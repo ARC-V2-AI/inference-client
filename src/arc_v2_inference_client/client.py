@@ -98,9 +98,9 @@ class InferenceClient:
             headers=memory_headers,
             transport=memory_transport,
         )
-        self.files = FileResource(self)
+        self.files = FileResource(self, max_bytes=settings.file_max_bytes)
         self.content = self.files
-        self.sessions = SessionStore()
+        self.sessions = SessionStore(settings.session_db_path)
         self.contexts = RuntimeContextResource(self)
         self.events = RuntimeEventResource(self)
 
@@ -248,9 +248,9 @@ class AsyncInferenceClient:
             headers=memory_headers,
             transport=memory_transport,
         )
-        self.files = AsyncFileResource(self)
+        self.files = AsyncFileResource(self, max_bytes=settings.file_max_bytes)
         self.content = self.files
-        self.sessions = AsyncSessionStore()
+        self.sessions = AsyncSessionStore(settings.session_db_path)
         self.contexts = AsyncRuntimeContextResource(self)
         self.events = AsyncRuntimeEventResource(self)
 
