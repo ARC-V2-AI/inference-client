@@ -216,7 +216,7 @@ class SessionStore:
             raise TypeError("asset data must be bytes")
         digest = hashlib.sha256(data).hexdigest()
         safe_suffix = (
-            suffix if isinstance(suffix, str) and re.fullmatch(r"\\.[A-Za-z0-9]{1,10}", suffix)
+            suffix if isinstance(suffix, str) and re.fullmatch(r"\.[A-Za-z0-9]{1,10}", suffix)
             else ".bin"
         )
         path = self.assets_dir / f"{digest}{safe_suffix}"
