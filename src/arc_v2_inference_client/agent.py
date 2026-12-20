@@ -461,7 +461,7 @@ class Agent:
             archived.append(message)
         return archived
 
-    def compact(self, summary: Mapping[str, Any] | None =, *, keep_recent_turns: int = 4,
+    def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
                 max_summary_tokens: int = 512) -> dict[str, Any]:
         if keep_recent_turns < 1:
             raise ValueError("keep_recent_turns must be at least 1")
@@ -891,7 +891,7 @@ class AsyncAgent:
             archived.append(message)
         return archived
 
-    async def compact(self, summary: Mapping[str, Any] | None =, *, keep_recent_turns: int = 4,
+    async def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
                       max_summary_tokens: int = 512) -> dict[str, Any]:
         if keep_recent_turns < 1:
             raise ValueError("keep_recent_turns must be at least 1")
