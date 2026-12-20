@@ -93,9 +93,14 @@ def response_json(response: Any, method: str, path: str) -> dict[str, Any]:
     if response.is_success:
         if response.status_code == 204 or not response.content:
             return {}
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as exc:
+            from .errors import InferenceProtocolError
+            raise InferenceProtocolError(f"{method} {path} returned invalid JSON") from exc
         if not isinstance(data, dict):
-            raise ValueError(f"{method} {path} returned a non-object JSON response")
+            from .errors import InferenceProtocolError
+            raise InferenceProtocolError(f"{method} {path} returned a non-object JSON response")
         return data
     detail: Any = response.text
     try:
@@ -105,7 +110,16 @@ def response_json(response: Any, method: str, path: str) -> dict[str, Any]:
     except (ValueError, json.JSONDecodeError):
         pass
     from .errors import InferenceAPIError
-    raise InferenceAPIError(response.status_code, method, path, detail)
+    request = getattr(response, "_request", None)
+    raise InferenceAPIError(
+        response.status_code,
+        method,
+        path,
+        detail,
+        url=str(request.url) if request is not None else None,
+        request_id=response.headers.get("x-request-id"),
+        headers=response.headers,
+    )
 
 
 def parse_sse_data(data: str) -> dict[str, Any] | None:
@@ -113,9 +127,13 @@ def parse_sse_data(data: str) -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(data)
-    except json.JSONDecodeError:
-        return {}
-    return value if isinstance(value, dict) else {}
+    except json.JSONDecodeError as exc:
+        from .errors import InferenceProtocolError
+        raise InferenceProtocolError("Received invalid JSON in the inference event stream") from exc
+    if not isinstance(value, dict):
+        from .errors import InferenceProtocolError
+        raise InferenceProtocolError("Inference event stream data must be a JSON object")
+    return value
 
 
 def tokenize_response(raw: dict[str, Any]) -> TokenizeResponse:

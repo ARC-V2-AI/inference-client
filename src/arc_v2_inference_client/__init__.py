@@ -2,7 +2,19 @@
 
 from .agent import Agent, AsyncAgent
 from .client import AsyncInferenceClient, InferenceClient
-from .errors import AgentLoopError, InferenceAPIError, InferenceClientError, ToolExecutionError
+from .config import ClientConfig
+from .errors import (
+    AgentLoopError,
+    InferenceAPIError,
+    InferenceClientError,
+    ToolExecutionError,
+    InferenceConnectionError,
+    InferenceProtocolError,
+    InferenceTimeoutError,
+    InferenceTransportError,
+    MemoryAPIError,
+)
+from .memory import AsyncMemoryClient, MemoryClient
 from .tools import Tool, tool
 from .types import (
     AgentEvent,
@@ -21,7 +33,7 @@ from .types import (
 
 Client = InferenceClient
 AsyncClient = AsyncInferenceClient
-__version__ = "3.0.0"
+__version__ = "3.2.0"
 
 __all__ = [
     "Agent",
@@ -29,6 +41,7 @@ __all__ = [
     "AgentLoopError",
     "AgentResult",
     "AgentTrace",
+    "AsyncMemoryClient",
     "AsyncAgent",
     "AsyncClient",
     "AsyncInferenceClient",
@@ -36,10 +49,17 @@ __all__ = [
     "ChatMessage",
     "ChatResponse",
     "Client",
+    "ClientConfig",
     "EmbeddingResponse",
     "InferenceAPIError",
+    "InferenceConnectionError",
     "InferenceClient",
     "InferenceClientError",
+    "InferenceProtocolError",
+    "InferenceTimeoutError",
+    "InferenceTransportError",
+    "MemoryAPIError",
+    "MemoryClient",
     "ModelInfo",
     "StreamEvent",
     "TokenizeResponse",

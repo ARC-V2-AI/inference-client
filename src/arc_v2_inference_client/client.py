@@ -13,6 +13,9 @@ from ._shared import (
     stream_event,
     tokenize_response,
 )
+from .config import ClientConfig
+from .errors import InferenceConnectionError, InferenceTimeoutError
+from .memory import AsyncMemoryClient, MemoryClient
 from .types import (
     ChatContext,
     ChatResponse,
@@ -22,6 +25,7 @@ from .types import (
 )
 
 _DEFAULT_URL = "http://127.0.0.1:7842"
+_DEFAULT_MEMORY_URL = "http://127.0.0.1:7843"
 
 
 class InferenceClient:
@@ -33,15 +37,35 @@ class InferenceClient:
 
     def __init__(
         self,
-        base_url: str = _DEFAULT_URL,
+        base_url: str | None = None,
         *,
         api_key: str | None = None,
-        timeout: float | httpx.Timeout = 120.0,
+        timeout: float | httpx.Timeout | None = None,
         headers: Mapping[str, str] | None = None,
         verify: bool | str = True,
         transport: httpx.BaseTransport | None = None,
+        config: ClientConfig | None = None,
+        memory_base_url: str | None = None,
+        memory_api_token: str | None = None,
+        memory_timeout: float | httpx.Timeout | None = None,
+        memory_headers: Mapping[str, str] | None = None,
+        memory_transport: httpx.BaseTransport | None = None,
     ) -> None:
         from ._shared import normalize_base_url
+
+        settings = config if config is not None else ClientConfig.from_env()
+        base_url = base_url if base_url is not None else settings.runtime_url
+        api_key = api_key if api_key is not None else settings.runtime_api_key
+        timeout = timeout if timeout is not None else settings.runtime_timeout
+        memory_base_url = (
+            memory_base_url if memory_base_url is not None else settings.memory_url
+        )
+        memory_api_token = (
+            memory_api_token if memory_api_token is not None else settings.memory_api_token
+        )
+        memory_timeout = (
+            memory_timeout if memory_timeout is not None else settings.memory_timeout
+        )
 
         request_headers = {"Accept": "application/json"}
         if api_key:
@@ -64,41 +88,58 @@ class InferenceClient:
         self.tokenizer = _TokenizerResource(self)
         self.context = _ContextResource(self)
         self.runtime = _RuntimeResource(self)
+        self.memory = MemoryClient(
+            memory_base_url or _DEFAULT_MEMORY_URL,
+            api_token=memory_api_token,
+            timeout=memory_timeout,
+            headers=memory_headers,
+            transport=memory_transport,
+        )
 
     def request(self, method: str, path: str, *, json_body: Any = None, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        response = self._http.request(method, path.lstrip("/"), json=json_body, params=params)
+        try:
+            response = self._http.request(method, path.lstrip("/"), json=json_body, params=params)
+        except httpx.TimeoutException as exc:
+            raise InferenceTimeoutError(method, path, str(exc), url=self.base_url) from exc
+        except httpx.RequestError as exc:
+            raise InferenceConnectionError(method, path, str(exc), url=self.base_url) from exc
         return response_json(response, method.upper(), path)
 
     def _stream(self, path: str, payload: dict[str, Any]) -> Iterator[StreamEvent]:
-        with self._http.stream(
-            "POST",
-            path.lstrip("/"),
-            json=payload,
-            headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"},
-        ) as response:
-            if not response.is_success:
-                response.read()
-                response_json(response, "POST", path)
-            data_lines: list[str] = []
-            for raw_line in response.iter_lines():
-                line = raw_line.strip()
-                if not line:
-                    if data_lines:
-                        data = parse_sse_data("\n".join(data_lines))
-                        data_lines.clear()
-                        if data is None:
-                            return
-                        if data:
-                            yield stream_event(data)
-                    continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip())
-            if data_lines:
-                data = parse_sse_data("\n".join(data_lines))
-                if data:
-                    yield stream_event(data)
+        try:
+            with self._http.stream(
+                "POST",
+                path.lstrip("/"),
+                json=payload,
+                headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"},
+            ) as response:
+                if not response.is_success:
+                    response.read()
+                    response_json(response, "POST", path)
+                data_lines: list[str] = []
+                for raw_line in response.iter_lines():
+                    line = raw_line.strip()
+                    if not line:
+                        if data_lines:
+                            data = parse_sse_data("\n".join(data_lines))
+                            data_lines.clear()
+                            if data is None:
+                                return
+                            if data:
+                                yield stream_event(data)
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
+                if data_lines:
+                    data = parse_sse_data("\n".join(data_lines))
+                    if data:
+                        yield stream_event(data)
+        except httpx.TimeoutException as exc:
+            raise InferenceTimeoutError("POST", path, str(exc), url=self.base_url) from exc
+        except httpx.RequestError as exc:
+            raise InferenceConnectionError("POST", path, str(exc), url=self.base_url) from exc
 
     def tokenize(
         self,
@@ -117,6 +158,7 @@ class InferenceClient:
         return Agent(self, **kwargs)
 
     def close(self) -> None:
+        self.memory.close()
         self._http.close()
 
     def __enter__(self) -> "InferenceClient":
@@ -131,15 +173,35 @@ class AsyncInferenceClient:
 
     def __init__(
         self,
-        base_url: str = _DEFAULT_URL,
+        base_url: str | None = None,
         *,
         api_key: str | None = None,
-        timeout: float | httpx.Timeout = 120.0,
+        timeout: float | httpx.Timeout | None = None,
         headers: Mapping[str, str] | None = None,
         verify: bool | str = True,
         transport: httpx.AsyncBaseTransport | None = None,
+        config: ClientConfig | None = None,
+        memory_base_url: str | None = None,
+        memory_api_token: str | None = None,
+        memory_timeout: float | httpx.Timeout | None = None,
+        memory_headers: Mapping[str, str] | None = None,
+        memory_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         from ._shared import normalize_base_url
+
+        settings = config if config is not None else ClientConfig.from_env()
+        base_url = base_url if base_url is not None else settings.runtime_url
+        api_key = api_key if api_key is not None else settings.runtime_api_key
+        timeout = timeout if timeout is not None else settings.runtime_timeout
+        memory_base_url = (
+            memory_base_url if memory_base_url is not None else settings.memory_url
+        )
+        memory_api_token = (
+            memory_api_token if memory_api_token is not None else settings.memory_api_token
+        )
+        memory_timeout = (
+            memory_timeout if memory_timeout is not None else settings.memory_timeout
+        )
 
         request_headers = {"Accept": "application/json"}
         if api_key:
@@ -162,41 +224,58 @@ class AsyncInferenceClient:
         self.tokenizer = _AsyncTokenizerResource(self)
         self.context = _AsyncContextResource(self)
         self.runtime = _AsyncRuntimeResource(self)
+        self.memory = AsyncMemoryClient(
+            memory_base_url or _DEFAULT_MEMORY_URL,
+            api_token=memory_api_token,
+            timeout=memory_timeout,
+            headers=memory_headers,
+            transport=memory_transport,
+        )
 
     async def request(self, method: str, path: str, *, json_body: Any = None, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        response = await self._http.request(method, path.lstrip("/"), json=json_body, params=params)
+        try:
+            response = await self._http.request(method, path.lstrip("/"), json=json_body, params=params)
+        except httpx.TimeoutException as exc:
+            raise InferenceTimeoutError(method, path, str(exc), url=self.base_url) from exc
+        except httpx.RequestError as exc:
+            raise InferenceConnectionError(method, path, str(exc), url=self.base_url) from exc
         return response_json(response, method.upper(), path)
 
     async def _stream(self, path: str, payload: dict[str, Any]) -> AsyncIterator[StreamEvent]:
-        async with self._http.stream(
-            "POST",
-            path.lstrip("/"),
-            json=payload,
-            headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"},
-        ) as response:
-            if not response.is_success:
-                await response.aread()
-                response_json(response, "POST", path)
-            data_lines: list[str] = []
-            async for raw_line in response.aiter_lines():
-                line = raw_line.strip()
-                if not line:
-                    if data_lines:
-                        data = parse_sse_data("\n".join(data_lines))
-                        data_lines.clear()
-                        if data is None:
-                            return
-                        if data:
-                            yield stream_event(data)
-                    continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip())
-            if data_lines:
-                data = parse_sse_data("\n".join(data_lines))
-                if data:
-                    yield stream_event(data)
+        try:
+            async with self._http.stream(
+                "POST",
+                path.lstrip("/"),
+                json=payload,
+                headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"},
+            ) as response:
+                if not response.is_success:
+                    await response.aread()
+                    response_json(response, "POST", path)
+                data_lines: list[str] = []
+                async for raw_line in response.aiter_lines():
+                    line = raw_line.strip()
+                    if not line:
+                        if data_lines:
+                            data = parse_sse_data("\n".join(data_lines))
+                            data_lines.clear()
+                            if data is None:
+                                return
+                            if data:
+                                yield stream_event(data)
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
+                if data_lines:
+                    data = parse_sse_data("\n".join(data_lines))
+                    if data:
+                        yield stream_event(data)
+        except httpx.TimeoutException as exc:
+            raise InferenceTimeoutError("POST", path, str(exc), url=self.base_url) from exc
+        except httpx.RequestError as exc:
+            raise InferenceConnectionError("POST", path, str(exc), url=self.base_url) from exc
 
     async def tokenize(
         self,
@@ -215,6 +294,7 @@ class AsyncInferenceClient:
         return AsyncAgent(self, **kwargs)
 
     async def aclose(self) -> None:
+        await self.memory.aclose()
         await self._http.aclose()
 
     async def __aenter__(self) -> "AsyncInferenceClient":
@@ -399,6 +479,25 @@ class _RuntimeResource:
     def status(self) -> dict[str, Any]:
         return self.client.request("GET", "runtime/status")
 
+    def capabilities(self) -> dict[str, Any]:
+        return self.client.request("GET", "runtime/capabilities")
+
+    def version(self) -> dict[str, Any]:
+        return self.client.request("GET", "runtime/version")
+
+    def process_content(
+        self, content: str, *, content_type: str = "text",
+        profile: str = "general", compression_level: int = 0,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        payload = {
+            "content": content, "content_type": content_type,
+            "profile": profile, "compression_level": compression_level,
+        }
+        if query is not None:
+            payload["query"] = query
+        return self.client.request("POST", "content/process", json_body=payload)
+
     def memory(self) -> dict[str, Any]:
         return self.client.request("GET", "runtime/memory")
 
@@ -414,6 +513,25 @@ class _AsyncRuntimeResource:
 
     async def status(self) -> dict[str, Any]:
         return await self.client.request("GET", "runtime/status")
+
+    async def capabilities(self) -> dict[str, Any]:
+        return await self.client.request("GET", "runtime/capabilities")
+
+    async def version(self) -> dict[str, Any]:
+        return await self.client.request("GET", "runtime/version")
+
+    async def process_content(
+        self, content: str, *, content_type: str = "text",
+        profile: str = "general", compression_level: int = 0,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        payload = {
+            "content": content, "content_type": content_type,
+            "profile": profile, "compression_level": compression_level,
+        }
+        if query is not None:
+            payload["query"] = query
+        return await self.client.request("POST", "content/process", json_body=payload)
 
     async def memory(self) -> dict[str, Any]:
         return await self.client.request("GET", "runtime/memory")

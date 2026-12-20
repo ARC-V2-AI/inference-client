@@ -20,10 +20,15 @@ class ChatMessage:
     tool_call_id: str | None = None
     reasoning_content: str | None = None
     tool_calls: list[JSON] | None = None
+    audio: JSON | None = None
+    audio_transcript: str | None = None
 
     def to_dict(self) -> JSON:
         result: JSON = {"role": self.role}
-        for key in ("content", "name", "tool_call_id", "reasoning_content", "tool_calls"):
+        for key in (
+            "content", "name", "tool_call_id", "reasoning_content",
+            "tool_calls", "audio", "audio_transcript",
+        ):
             value = getattr(self, key)
             if value is not None:
                 result[key] = value
@@ -146,6 +151,10 @@ class StreamEvent:
     reasoning: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     warning: str | None = None
+    audio: JSON | None = None
+    audio_transcript: str | None = None
+    usage: JSON = field(default_factory=dict)
+    finish_reason: str | None = None
 
     @classmethod
     def from_chunk(cls, value: JSON) -> "StreamEvent":
@@ -154,6 +163,9 @@ class StreamEvent:
         delta = _mapping(choice.get("delta"))
         text = str(delta.get("content") or "")
         reasoning = str(delta.get("reasoning_content") or delta.get("reasoning") or "")
+        audio_value = _mapping(delta.get("audio"))
+        audio = dict(audio_value) if audio_value else None
+        audio_transcript = str(delta.get("audio_transcript") or "") or None
         calls_list: list[ToolCall] = []
         for i, value in enumerate(delta.get("tool_calls") or []):
             item = _mapping(value)
@@ -169,20 +181,39 @@ class StreamEvent:
                 )
             )
         calls = tuple(calls_list)
-        if text:
+        finish_reason = choice.get("finish_reason")
+        usage_value = _mapping(value.get("usage"))
+        usage = dict(usage_value)
+        if value.get("error"):
+            event_type = "error"
+        elif text:
             event_type = "text"
         elif reasoning:
             event_type = "reasoning"
         elif calls:
             event_type = "tool_call"
-        elif choice.get("finish_reason"):
+        elif audio is not None:
+            event_type = "audio"
+        elif audio_transcript:
+            event_type = "audio_transcript"
+        elif finish_reason:
             event_type = "finish"
+        elif usage:
+            event_type = "usage"
         else:
             event_type = "chunk"
-        
+
         warning_value = choice.get("warning")
         warning = str(warning_value) if warning_value else None
-        return cls(event_type, value, text, reasoning, calls, warning)
+        return cls(
+            event_type, value, text, reasoning, calls, warning,
+            audio, audio_transcript, usage,
+            str(finish_reason) if finish_reason is not None else None,
+        )
+
+    @property
+    def is_final(self) -> bool:
+        return self.finish_reason is not None
 
 
 @dataclass(frozen=True, slots=True)
