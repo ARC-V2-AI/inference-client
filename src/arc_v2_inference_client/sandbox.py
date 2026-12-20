@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import re
-import resource
 import shutil
 import signal
 import subprocess
@@ -120,6 +119,11 @@ class Sandbox:
         if not self.bwrap_path:
             raise SandboxUnavailableError(
                 "bubblewrap (bwrap) is required. Install bubblewrap; ARC will not run unsandboxed."
+            )
+        self.prlimit_path = shutil.which("prlimit")
+        if not self.prlimit_path:
+            raise SandboxUnavailableError(
+                "prlimit (util-linux) is required to enforce process resource limits."
             )
         self.env = self._validate_env(env or {})
         self._processes: dict[str, _ProcessRecord] = {}
@@ -247,18 +251,18 @@ class Sandbox:
         ]
         for key, value in {**self.env, **child_env}.items():
             args.extend(["--setenv", key, value])
-        args.extend(["--", *argv])
+        args.extend([
+            "--",
+            str(self.prlimit_path),
+            f"--cpu={self.limits.cpu_seconds}",
+            f"--as={self.limits.memory_bytes}",
+            f"--fsize={self.limits.file_size_bytes}",
+            f"--nofile={self.limits.open_files}",
+            f"--nproc={self.limits.processes}",
+            "--",
+            *argv,
+        ])
         return args
-
-    def _limit_child(self) -> None:
-        limits = self.limits
-        resource.setrlimit(resource.RLIMIT_CPU, (limits.cpu_seconds, limits.cpu_seconds + 1))
-        resource.setrlimit(resource.RLIMIT_AS, (limits.memory_bytes, limits.memory_bytes))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (limits.file_size_bytes, limits.file_size_bytes))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (limits.open_files, limits.open_files))
-        if hasattr(resource, "RLIMIT_NPROC"):
-            resource.setrlimit(resource.RLIMIT_NPROC, (limits.processes, limits.processes))
-        os.umask(0o077)
 
     def start_process(
         self,
@@ -283,7 +287,6 @@ class Sandbox:
                 stderr=stderr_file,
                 start_new_session=True,
                 close_fds=True,
-                preexec_fn=self._limit_child,
             )
         except FileNotFoundError as exc:
             stdout_file.close()
