@@ -6,7 +6,23 @@
 
 </div>
 
-The client provides stateless chat/completion requests, streaming, token/context inspection, runtime resource controls, embeddings and synchronous/asynchronous tool agents. Agent message history is owned by the client process; the inference server does not persist conversations.
+The client provides stateless chat/completion requests, streaming, token/context inspection, runtime resource controls, embeddings, sync/async Agents, persistent local sessions, task Notes, automatic file ingestion, validated Python tool orchestration and Runtime lifecycle events. The Client owns the durable Agent transcript; Runtime contexts are optional inference accelerators and ARC Memory remains a separate service.
+
+## Contents
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Token and context control](#token-and-context-control)
+- [Agents, Notes and Memory](#agents-notes-and-memory)
+- [Persistent sessions](#persistent-sessions)
+- [Files and Python tool programs](#files-and-python-tool-programs)
+- [Runtime contexts and events](#runtime-contexts-and-events)
+- [Streaming](#streaming)
+- [Embeddings](#embeddings)
+- [Configuration](#configuration)
+- [API surface](#api-surface)
+- [Documentation](#documentation)
+- [Design boundaries](#design-boundaries)
 
 ## Install
 
@@ -61,7 +77,7 @@ print(response.usage)
 # {"prompt_tokens": ..., "completion_tokens": ..., "total_tokens": ...}
 ```
 
-## Local agent history
+## Agents, Notes and Memory
 
 ```python
 from arc_v2_inference_client import InferenceClient, tool
@@ -75,23 +91,84 @@ with InferenceClient() as client:
     agent = client.agent(
         instructions="Use tools when helpful. Be concise.",
         tools=[add],
-        max_iterations=8,
-        max_output_tokens=512,
+        memory=True,  # optional separate ARC Memory integration
     )
+    result = agent.run("What is 12 + 30?")
+    print(result.text)
 
-    first = agent.run("What is 12 + 30?")
-    second = agent.run("Multiply that result by two.")
-    print(first.text, second.text)
-
-    # History remains in this Agent instance, not on the server.
-    state = agent.export_state()
-    agent.reset()
-    agent.restore_state(state)
+    # Task Notes are temporary Agent state, not long-term Memory.
+    note = agent.notes.add("Keep the API backward compatible", tags=["constraint"])
+    print(agent.notes.search("API"))
 ```
 
-The agent sends its complete local message list with each inference request. Assistant tool-call messages and tool results are appended locally so multi-step tool loops remain coherent. `reset()` discards that agent's working transcript. `export_state()` and `restore_state()` let the caller persist or restore it using its own storage mechanism.
+Sync and async Agents reuse the existing `Tool`/`@tool` registry. Notes are
+available through a built-in model-facing `notes` tool and a deterministic
+reminder; note content is not injected wholesale each turn. `memory=True`
+enables a single `memory` action tool and bounded retrieval from the independent
+ARC Memory service. Retrieved records are reference data, not privileged
+instructions. Memory integration fails soft when the service is offline.
 
-Agents are independent client-side objects. A main agent can pause while a temporary subagent runs through the same inference client. The runtime serializes their inference requests and clears shared KV contents after each generation. The subagent should be discarded after its result is returned; its local transcript is then released with the object. This does not create per-agent GPU allocations or retained KV sessions.
+`export_state()` / `restore_state()` now include a versioned Agent state with
+messages, Notes, summary, task state, tool audit events and asset references.
+
+## Persistent sessions
+
+```python
+with InferenceClient() as client:
+    agent = client.agent(instructions="You are a project assistant.")
+    agent.run("Start a project plan.")
+    saved = agent.save(title="Project plan")
+
+    resumed = client.agent(instructions="You are a project assistant.")
+    resumed.open_session(saved.id)
+    print(resumed.run("Continue the plan.").text)
+```
+
+The default local SQLite store is `~/.arc/sessions.sqlite3`. Set
+`ARC_SESSION_DB_PATH` to change it. Session transcripts remain recoverable
+without a Runtime KV snapshot or across model/runtime upgrades. See
+[Session API](docs/SESSIONS.md).
+
+## Files and Python tool programs
+
+```python
+with InferenceClient() as client:
+    document = client.files.read("report.pdf")
+    print(document.detected_kind, document.text, document.warnings)
+
+    agent = client.agent(tools=[add])
+    result = agent.run_python("Use the registered tools and calculate the result.")
+    print(result.execution.result, result.answer.text)
+```
+
+The file API detects format and routes documents to Runtime content processing
+and media to existing Runtime multimodal adapters. Files are bounded by
+`ARC_FILE_MAX_BYTES` (20 MiB maximum); the Runtime currently accepts JSON
+content payloads rather than streamed uploads. Python orchestration is opt-in:
+Runtime validates the complete program, then a restricted Client AST interpreter
+executes only explicitly registered tools. It never uses Python `exec` or
+`eval`. See [Files and Tool Programs](docs/FILES_AND_TOOL_PROGRAMS.md).
+
+## Runtime contexts and events
+
+```python
+with InferenceClient() as client:
+    agent = client.agent(instructions="You are concise.")
+    context = agent.create_runtime_context()
+    result = agent.run("Hello")
+    context.suspend()
+    context.resume()
+
+    # A separate ARC progress stream; chat SSE remains OpenAI-compatible.
+    for event in client.events.stream(agent.last_request_id):
+        print(event.type, event.stage, event.status)
+```
+
+Runtime contexts retain text-only prompt/KV state in bounded process RAM; they
+are not durable sessions and do not survive Runtime restart. The full transcript
+remains in the Client SessionStore. Runtime progress is delivered separately
+from standard OpenAI-compatible responses and streams. See
+[Contexts and Events](docs/CONTEXTS_AND_EVENTS.md).
 
 ## Streaming
 
@@ -127,12 +204,13 @@ The runtime returns HTTP 503 when a dedicated embedding model is not configured 
 
 ```python
 with InferenceClient() as client:
+    print(client.runtime.capabilities())
     print(client.runtime.status())
     print(client.runtime.memory())
-    client.runtime.clear_cache()
 ```
 
-`clear_cache()` is a global administrative operation that clears the active shared KV sequence. The shared KV allocation remains reserved for reuse; it is not an operation that returns the model's allocated VRAM to the operating system. Do not call it concurrently with work that expects retained inference state. The current runtime has no retained per-agent KV sessions.
+`clear_cache()` is a global administrative operation and may invalidate
+Runtime context snapshots. It is not a context-switching API.
 
 ## Async usage
 
@@ -142,41 +220,62 @@ from arc_v2_inference_client import AsyncInferenceClient
 async with AsyncInferenceClient() as client:
     agent = client.agent(instructions="You are concise.")
     result = await agent.run("Hello")
-    print(result.text)
-    print(await client.runtime.memory())
+    saved = await agent.save(title="Conversation")
+    await agent.open_session(saved.id)
+    file_result = await client.files.read("report.pdf")
+    print(result.text, file_result.text)
 ```
 
-Async agents support synchronous and `async def` tools.
+Async sessions, file processing, Memory methods, Runtime context resources,
+events and Python orchestration have awaitable equivalents. Async Agents
+support regular synchronous tools and `async def` tools.
+
+## Configuration
+
+| Variable | Type | Default | Purpose |
+|---|---|---|---|
+| `ARC_RUNTIME_URL` (fallback `ARC_INFERENCE_URL`) | URL string | `http://127.0.0.1:7842` | Runtime API URL |
+| `ARC_RUNTIME_API_KEY` (fallback `ARC_INFERENCE_API_KEY`) | string | unset | Runtime bearer token |
+| `ARC_RUNTIME_TIMEOUT` | positive float | `120` seconds | Runtime HTTP timeout |
+| `ARC_MEMORY_URL` (fallback `ARC_MEMORY_BASE_URL`) | URL string | `http://127.0.0.1:7843` | Separate Memory service |
+| `ARC_MEMORY_API_TOKEN` | string | unset | Memory bearer token |
+| `ARC_MEMORY_TIMEOUT` | positive float | `10` seconds | Memory HTTP timeout |
+| `ARC_SESSION_DB_PATH` | path | `~/.arc/sessions.sqlite3` | Local SQLite session store |
+| `ARC_FILE_MAX_BYTES` | integer | `20971520` | File API limit (maximum 20 MiB) |
+
+Explicit constructor arguments override `ClientConfig.from_env()`. The SDK does
+not load `.env` files automatically.
 
 ## API surface
 
-| Client method | Runtime route | Purpose |
+| Client method | Runtime route / storage | Purpose |
 |---|---|---|
 | `client.chat.create(...)` | `POST /v1/chat/completions` | Stateless chat and streaming |
 | `client.completions.create(...)` | `POST /v1/completions` | Text completion |
 | `client.embeddings.create(...)` | `POST /v1/embeddings` | Embeddings |
-| `client.model.get()` | `GET /v1/model` | Model metadata |
-| `client.models.list()` | `GET /v1/models` | Model listing |
+| `client.files.read(path)` | `POST /v1/content/process` or multimodal chat | Automatic file ingestion |
+| `client.sessions.*` | Local SQLite | Durable transcript sessions |
+| `client.contexts.create(...)` | `POST /v1/runtime/contexts` | Retained Runtime context |
+| `client.events.stream(request_id)` | `GET /v1/runtime/events` | ARC lifecycle progress |
 | `client.tokenize(...)` | `POST /v1/tokenize` | Token counts and IDs |
 | `client.chat.context(...)` | `POST /v1/context/inspect` | Rendered prompt budget |
+| `client.runtime.capabilities()` | `GET /v1/runtime/capabilities` | Backend/media capability inspection |
 | `client.runtime.status()` | `GET /v1/runtime/status` | Runtime and queue state |
 | `client.runtime.memory()` | `GET /v1/runtime/memory` | Process and GPU memory snapshot |
-| `client.runtime.clear_cache()` | `POST /v1/runtime/cache/clear` | Global KV-content clear |
 
-## Migration from persisted conversations
+## Documentation
 
-- Replace `client.conversation(...)` with `client.agent(...)` or maintain your own `messages` list and call `client.chat.create(messages, stream=False)`.
-- Replace `client.conversations.*` with caller-owned persistence using `Agent.export_state()` / `restore_state()`.
-- Each chat request must now include the complete message history.
-- `AgentResult` no longer exposes a server conversation ID; agent history belongs to the client.
-
-The previous SQLite conversation database is no longer read or modified by the runtime. Back it up or export its contents before removing it manually.
+- [Agent API](docs/AGENT_API.md)
+- [Sessions](docs/SESSIONS.md)
+- [Files and Python Tool Programs](docs/FILES_AND_TOOL_PROGRAMS.md)
+- [Runtime Contexts and Events](docs/CONTEXTS_AND_EVENTS.md)
+- [SDK 3.3 upgrade notes](docs/SDK_3_3.md)
 
 ## Design boundaries
 
-- Runtime: model lifecycle, native rendering/tokenization, context enforcement, serialized inference and KV cleanup.
-- Client/Agent: working transcript, tool execution, agent orchestration and local state export/restore.
-- ARC Memory Manager: long-term/episodic/semantic memory and summarization should remain a separate ARC service or client-side component.
-- KV cache: an inference performance resource, not persistent agent memory.
+- Runtime: model lifecycle, native rendering/tokenization, content extraction, AST validation, retained text contexts and ARC progress events.
+- Client/Agent: transcript/session persistence, Notes, tool execution, restricted Python orchestration, subagent lifecycle, compaction and file convenience APIs.
+- ARC Memory: identity, protected directives, SQLite persistence, retrieval, embeddings and long-term knowledge.
+- Runtime KV snapshots: bounded process-local acceleration only; never the sole transcript archive.
 
-The runtime API currently has no authentication. Keep the service bound to localhost unless protected by an authenticated gateway.
+Keep the Runtime bound to localhost or behind an authenticated gateway. Runtime and Memory credentials are configured separately.
