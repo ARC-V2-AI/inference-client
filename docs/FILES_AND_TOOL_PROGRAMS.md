@@ -77,8 +77,8 @@ print(run.answer.text)
 The interpreter is not Python `exec` in a restricted globals dictionary. It
 walks a small AST allowlist and evaluates approved expressions/statements.
 Supported constructs include assignments, bounded `for` loops, `if`, basic
-operators/containers, selected helpers from `math`, `json`, `re`,
-`statistics`, `datetime`, and direct calls to `tools.<registered_name>`
+operators/containers, selected helpers from `math`, `json`, `statistics`,
+`datetime`, and direct calls to `tools.<registered_name>`
 using keyword arguments.
 
 Arbitrary imports, filesystem/network/subprocess access, environment access,
