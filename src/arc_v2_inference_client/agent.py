@@ -975,9 +975,12 @@ class Agent:
         if saved_context is not None:
             try:
                 saved_context.suspend()
+            except Exception as exc:
+                self.context_warning = f"Previous Runtime context could not suspend for Python orchestration: {type(exc).__name__}"
+            try:
                 saved_context.release()
             except Exception as exc:
-                self.context_warning = f"Previous Runtime context could not be released for Python orchestration: {type(exc).__name__}"
+                self.context_warning = f"Previous Runtime context could not release for Python orchestration: {type(exc).__name__}"
             self.runtime_context = None
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
         self._messages.append(user_message)
@@ -1750,9 +1753,12 @@ class AsyncAgent:
         if saved_context is not None:
             try:
                 await saved_context.suspend()
+            except Exception as exc:
+                self.context_warning = f"Previous Runtime context could not suspend for Python orchestration: {type(exc).__name__}"
+            try:
                 await saved_context.release()
             except Exception as exc:
-                self.context_warning = f"Previous Runtime context could not be released for Python orchestration: {type(exc).__name__}"
+                self.context_warning = f"Previous Runtime context could not release for Python orchestration: {type(exc).__name__}"
             self.runtime_context = None
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
         self._messages.append(user_message)
