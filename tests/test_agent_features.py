@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import threading
 
 import httpx
 import pytest
@@ -578,18 +579,29 @@ def test_stream_recovers_from_incomplete_native_tool_call(tmp_path):
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
 
     events = []
+    incomplete_event_received = threading.Event()
+    recovery_event_received = threading.Event()
+
+    def on_agent_event(event):
+        events.append(event)
+        if event.type == "tool_call_incomplete":
+            incomplete_event_received.set()
+        elif event.type == "tool_call_recovery_started":
+            recovery_event_received.set()
     with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
         agent = client.agent(
             instructions="You are ARC.",
             context_limit=16_384,
             max_tool_call_tokens=4_096,
-            event_callback=events.append,
+            event_callback=on_agent_event,
         )
         yielded = list(agent.stream("Create a website.", trace=True))
 
     assert request_count == 2
     assert agent.last_result is not None
     assert agent.last_result.text == "The task is complete."
+    assert incomplete_event_received.wait(timeout=1.0)
+    assert recovery_event_received.wait(timeout=1.0)
     assert any(event.type == "tool_call_incomplete" for event in events)
     assert any(event.type == "tool_call_recovery_started" for event in events)
     assert "not executed" in agent.messages[-2]["content"].lower()

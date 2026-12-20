@@ -2,6 +2,10 @@
 
 from .agent import Agent, AsyncAgent
 from .audio import AsyncAudioResource, AudioResource
+from .sandbox import (
+    Sandbox, SandboxConfigurationError, SandboxError, SandboxLimits,
+    SandboxProcessInfo, SandboxResult, SandboxUnavailableError,
+)
 from .client import AsyncInferenceClient, InferenceClient
 from .config import ClientConfig
 from .errors import (
@@ -51,6 +55,13 @@ __version__ = "3.3.0"
 
 __all__ = [
     "Agent",
+    "Sandbox",
+    "SandboxLimits",
+    "SandboxResult",
+    "SandboxProcessInfo",
+    "SandboxError",
+    "SandboxUnavailableError",
+    "SandboxConfigurationError",
     "AudioResource",
     "AsyncAudioResource",
     "AudioResult",
