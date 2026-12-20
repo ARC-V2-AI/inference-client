@@ -296,6 +296,59 @@ def _response_from_stream(events: list[StreamEvent]) -> ChatResponse:
     )
 
 
+_INCOMPLETE_TOOL_CALL_RETRIES = 2
+
+
+def _is_incomplete_tool_call(response: ChatResponse) -> bool:
+    warning = response.warning or ""
+    return (
+        response.finish_reason == "length"
+        and "tool_call_incomplete" in warning
+    )
+
+
+def _tool_result_outcome(value: Any) -> tuple[bool, str | None]:
+    """Recognize structured tool failures even when the callable returned normally."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return True, None
+    if isinstance(value, Mapping) and value.get("ok") is False:
+        reason = value.get("message") or value.get("error") or "tool returned ok=false"
+        return False, str(reason)[:1_000]
+    return True, None
+
+
+def _increase_tool_call_budget(params: dict[str, Any]) -> int:
+    """Increase a truncated tool budget without consuming the entire context."""
+    context_limit = int(params.get("context_limit") or 16_384)
+    current = int(
+        params.get("max_tool_call_tokens")
+        or params.get("max_output_tokens")
+        or 4_096
+    )
+    ceiling = max(256, context_limit // 2)
+    updated = min(max(current * 2, current + 1_024), ceiling)
+    params["max_tool_call_tokens"] = updated
+    return updated
+
+
+def _incomplete_tool_retry_message(response: ChatResponse, retry: int) -> dict[str, Any]:
+    warning = response.warning or "Runtime discarded an incomplete native tool call."
+    return {
+        "role": "user",
+        "content": (
+            "[ARC tool-call recovery]\n"
+            f"The previous native tool call was incomplete ({warning}) and was discarded by Runtime. "
+            "That incomplete call was NOT executed. Continue the original task; do not claim that it ran. "
+            "Reduce the size of the next tool arguments. For existing files, use a focused edit operation. "
+            "For long new files, write bounded chunks and commit only after the final chunk. "
+            f"This is recovery attempt {retry} of {_INCOMPLETE_TOOL_CALL_RETRIES}."
+        ),
+    }
+
+
 def _tool_messages(
     calls: list[ToolCall],
     tools: dict[str, Tool],
@@ -320,7 +373,7 @@ def _tool_messages(
             if spec is None:
                 raise ToolExecutionError(f"Unknown tool: {call.name}")
             result = spec.execute(call.arguments)
-            success, error = True, None
+            success, error = _tool_result_outcome(result)
         except Exception as exc:
             if error_mode == "raise":
                 raise
@@ -1296,6 +1349,39 @@ class Agent:
             self.context_warning = f"Retained context could not be reseeded after compaction; using stateless requests: {exc}"
             return False
 
+    def _retry_incomplete_tool_call(
+        self,
+        response: ChatResponse,
+        params: dict[str, Any],
+        retry: int,
+    ) -> list[dict[str, Any]]:
+        """Discard the incomplete assistant turn and reseed retained context safely."""
+        retry_message = _incomplete_tool_retry_message(response, retry)
+        had_context = self.runtime_context is not None
+        if had_context:
+            old_context = self.runtime_context
+            try:
+                old_context.release()
+            except Exception:
+                pass
+            self.runtime_context = None
+        self._messages.append(retry_message)
+        if had_context:
+            try:
+                context = self.client.contexts.create(
+                    self._messages[:-1],
+                    client_id=self.client_id,
+                    session_id=self.session_id,
+                )
+                self.attach_runtime_context(context)
+                return [retry_message]
+            except Exception as exc:
+                self.context_warning = (
+                    "Retained Runtime context could not be reseeded after an "
+                    f"incomplete tool call; continuing statelessly: {exc}"
+                )
+        return []
+
     def run(
         self,
         prompt: str,
@@ -1324,6 +1410,7 @@ class Agent:
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
+        incomplete_retries = 0
 
         for iteration in range(1, self.max_iterations + 1):
             request = dict(params)
@@ -1349,6 +1436,34 @@ class Agent:
                     "text": response.text,
                     "request_id": self.last_request_id,
                 }))
+            if _is_incomplete_tool_call(response):
+                if incomplete_retries >= _INCOMPLETE_TOOL_CALL_RETRIES:
+                    trace_events.append(AgentEvent("tool_call_recovery_exhausted", {
+                        "warning": response.warning,
+                        "finish_reason": response.finish_reason,
+                    }))
+                    raise AgentLoopError(
+                        "Runtime truncated a native tool call and recovery was exhausted. "
+                        "The incomplete tool call was not executed."
+                    )
+                incomplete_retries += 1
+                new_budget = _increase_tool_call_budget(params)
+                trace_events.append(AgentEvent("tool_call_incomplete", {
+                    "warning": response.warning,
+                    "finish_reason": response.finish_reason,
+                    "retry": incomplete_retries,
+                    "max_tool_call_tokens": new_budget,
+                }))
+                pending_delta = self._retry_incomplete_tool_call(
+                    response, params, incomplete_retries
+                )
+                trace_events.append(AgentEvent("tool_call_recovery_started", {
+                    "retry": incomplete_retries,
+                    "max_tool_call_tokens": new_budget,
+                    "context_reseeded": self.runtime_context is not None,
+                }))
+                continue
+
             assistant_message = response.message
             self._messages.append(assistant_message)
             if not response.tool_calls:
@@ -1368,14 +1483,10 @@ class Agent:
             tool_messages = self._archive_tool_messages(tool_messages)
             for call, message in zip(response.tool_calls, tool_messages):
                 tool_result = message.get("content")
-                try:
-                    tool_result_data = json.loads(tool_result) if isinstance(tool_result, str) else {}
-                except (ValueError, TypeError):
-                    tool_result_data = {}
+                success, error = _tool_result_outcome(tool_result)
                 self._record_tool_event({
                     "name": call.name, "arguments": call.arguments_dict(),
-                    "result": tool_result, "success": tool_result_data.get("ok") is not False,
-                    "error": tool_result_data.get("error"),
+                    "result": tool_result, "success": success, "error": error,
                 })
             self._messages.extend(tool_messages)
             pending_delta = tool_messages
@@ -1518,6 +1629,7 @@ class Agent:
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
+        incomplete_retries = 0
 
         for iteration in range(1, self.max_iterations + 1):
             request = dict(params)
@@ -1543,6 +1655,37 @@ class Agent:
                 received.append(event)
                 yield event
             response = _response_from_stream(received)
+            if _is_incomplete_tool_call(response):
+                if incomplete_retries >= _INCOMPLETE_TOOL_CALL_RETRIES:
+                    trace_events.append(AgentEvent("tool_call_recovery_exhausted", {
+                        "warning": response.warning,
+                        "finish_reason": response.finish_reason,
+                    }))
+                    raise AgentLoopError(
+                        "Runtime truncated a native tool call and recovery was exhausted. "
+                        "The incomplete tool call was not executed."
+                    )
+                incomplete_retries += 1
+                new_budget = _increase_tool_call_budget(params)
+                event = AgentEvent("tool_call_incomplete", {
+                    "warning": response.warning,
+                    "finish_reason": response.finish_reason,
+                    "retry": incomplete_retries,
+                    "max_tool_call_tokens": new_budget,
+                })
+                trace_events.append(event)
+                pending_delta = self._retry_incomplete_tool_call(
+                    response, params, incomplete_retries
+                )
+                recovery_event = AgentEvent("tool_call_recovery_started", {
+                    "retry": incomplete_retries,
+                    "max_tool_call_tokens": new_budget,
+                    "context_reseeded": self.runtime_context is not None,
+                })
+                trace_events.append(recovery_event)
+                yield event
+                yield recovery_event
+                continue
             self._messages.append(response.message)
             if trace:
                 trace_events.append(AgentEvent("model_response", {
@@ -2237,6 +2380,39 @@ class AsyncAgent:
             self.context_warning = f"Retained context could not be reseeded after compaction; using stateless requests: {exc}"
             return False
 
+    async def _retry_incomplete_tool_call(
+        self,
+        response: ChatResponse,
+        params: dict[str, Any],
+        retry: int,
+    ) -> list[dict[str, Any]]:
+        """Discard the incomplete assistant turn and reseed retained context safely."""
+        retry_message = _incomplete_tool_retry_message(response, retry)
+        had_context = self.runtime_context is not None
+        if had_context:
+            old_context = self.runtime_context
+            try:
+                await old_context.release()
+            except Exception:
+                pass
+            self.runtime_context = None
+        self._messages.append(retry_message)
+        if had_context:
+            try:
+                context = await self.client.contexts.create(
+                    self._messages[:-1],
+                    client_id=self.client_id,
+                    session_id=self.session_id,
+                )
+                self.attach_runtime_context(context)
+                return [retry_message]
+            except Exception as exc:
+                self.context_warning = (
+                    "Retained Runtime context could not be reseeded after an "
+                    f"incomplete tool call; continuing statelessly: {exc}"
+                )
+        return []
+
     async def run(
         self,
         prompt: str,
@@ -2265,6 +2441,7 @@ class AsyncAgent:
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
+        incomplete_retries = 0
 
         for iteration in range(1, self.max_iterations + 1):
             request = dict(params)
@@ -2284,6 +2461,34 @@ class AsyncAgent:
             else:
                 response = await self.client.chat.create(outgoing, stream=False, _arc_request_id=request_id,
                                                          _arc_client_id=self.client_id, _arc_session_id=self.session_id, **request)
+            if _is_incomplete_tool_call(response):
+                if incomplete_retries >= _INCOMPLETE_TOOL_CALL_RETRIES:
+                    trace_events.append(AgentEvent("tool_call_recovery_exhausted", {
+                        "warning": response.warning,
+                        "finish_reason": response.finish_reason,
+                    }))
+                    raise AgentLoopError(
+                        "Runtime truncated a native tool call and recovery was exhausted. "
+                        "The incomplete tool call was not executed."
+                    )
+                incomplete_retries += 1
+                new_budget = _increase_tool_call_budget(params)
+                trace_events.append(AgentEvent("tool_call_incomplete", {
+                    "warning": response.warning,
+                    "finish_reason": response.finish_reason,
+                    "retry": incomplete_retries,
+                    "max_tool_call_tokens": new_budget,
+                }))
+                pending_delta = await self._retry_incomplete_tool_call(
+                    response, params, incomplete_retries
+                )
+                trace_events.append(AgentEvent("tool_call_recovery_started", {
+                    "retry": incomplete_retries,
+                    "max_tool_call_tokens": new_budget,
+                    "context_reseeded": self.runtime_context is not None,
+                }))
+                continue
+
             assistant_message = response.message
             self._messages.append(assistant_message)
             if trace:
@@ -2317,7 +2522,7 @@ class AsyncAgent:
                     if spec is None:
                         raise ToolExecutionError(f"Unknown tool: {call.name}")
                     content = await spec.aexecute(call.arguments)
-                    success, error = True, None
+                    success, error = _tool_result_outcome(content)
                 except Exception as exc:
                     if self.tool_error_mode == "raise":
                         raise
@@ -2478,6 +2683,7 @@ class AsyncAgent:
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
+        incomplete_retries = 0
 
         for iteration in range(1, self.max_iterations + 1):
             request = dict(params)
@@ -2504,6 +2710,37 @@ class AsyncAgent:
                 received.append(event)
                 yield event
             response = _response_from_stream(received)
+            if _is_incomplete_tool_call(response):
+                if incomplete_retries >= _INCOMPLETE_TOOL_CALL_RETRIES:
+                    trace_events.append(AgentEvent("tool_call_recovery_exhausted", {
+                        "warning": response.warning,
+                        "finish_reason": response.finish_reason,
+                    }))
+                    raise AgentLoopError(
+                        "Runtime truncated a native tool call and recovery was exhausted. "
+                        "The incomplete tool call was not executed."
+                    )
+                incomplete_retries += 1
+                new_budget = _increase_tool_call_budget(params)
+                event = AgentEvent("tool_call_incomplete", {
+                    "warning": response.warning,
+                    "finish_reason": response.finish_reason,
+                    "retry": incomplete_retries,
+                    "max_tool_call_tokens": new_budget,
+                })
+                trace_events.append(event)
+                pending_delta = await self._retry_incomplete_tool_call(
+                    response, params, incomplete_retries
+                )
+                recovery_event = AgentEvent("tool_call_recovery_started", {
+                    "retry": incomplete_retries,
+                    "max_tool_call_tokens": new_budget,
+                    "context_reseeded": self.runtime_context is not None,
+                })
+                trace_events.append(recovery_event)
+                yield event
+                yield recovery_event
+                continue
             self._messages.append(response.message)
             if trace:
                 trace_events.append(AgentEvent("model_response", {
@@ -2534,7 +2771,7 @@ class AsyncAgent:
                     if spec is None:
                         raise ToolExecutionError(f"Unknown tool: {call.name}")
                     content = await spec.aexecute(call.arguments)
-                    success, error = True, None
+                    success, error = _tool_result_outcome(content)
                 except Exception as exc:
                     if self.tool_error_mode == "raise":
                         raise

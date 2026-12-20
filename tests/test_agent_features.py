@@ -542,6 +542,115 @@ async def test_async_agent_memory_context_uses_one_leading_system_message(tmp_pa
     assert "Keep instructions together" in content
 
 
+def test_stream_recovers_from_incomplete_native_tool_call(tmp_path):
+    request_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        if request.url.path.endswith("/chat/completions"):
+            request_count += 1
+        if request_count == 1:
+            chunks = [
+                {"choices": [{"index": 0, "delta": {"role": "assistant"}}]},
+                {"choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "length",
+                    "warning": "tool_call_incomplete: parser stopped in 'xml_param_value'",
+                }]},
+            ]
+            body = "".join("data: " + json.dumps(item) + "\n\n" for item in chunks)
+            body += "data: [DONE]\n\n"
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+        body = (
+            "data: " + json.dumps({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "The task is complete."},
+                    "finish_reason": None,
+                }]
+            }) + "\n\n"
+            + "data: " + json.dumps({
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            }) + "\n\n"
+            + "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+    events = []
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(
+            instructions="You are ARC.",
+            context_limit=16_384,
+            max_tool_call_tokens=4_096,
+            event_callback=events.append,
+        )
+        yielded = list(agent.stream("Create a website.", trace=True))
+
+    assert request_count == 2
+    assert agent.last_result is not None
+    assert agent.last_result.text == "The task is complete."
+    assert any(event.type == "tool_call_incomplete" for event in events)
+    assert any(event.type == "tool_call_recovery_started" for event in events)
+    assert "not executed" in agent.messages[-2]["content"].lower()
+
+
+def test_incomplete_native_tool_call_is_not_returned_as_success(tmp_path):
+    request_count = 0
+    recovery_messages = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        if request.url.path.endswith("/chat/completions"):
+            request_count += 1
+        if request_count == 2 and request.url.path.endswith("/chat/completions"):
+            recovery_messages.extend(json.loads(request.content.decode()).get("messages", []))
+        if request_count == 1 and request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={
+                "id": "chat-incomplete",
+                "choices": [{
+                    "message": {"role": "assistant", "content": None},
+                    "finish_reason": "length",
+                    "warning": "tool_call_incomplete: parser stopped in 'xml_param_value'",
+                }],
+                "usage": {},
+            })
+        return httpx.Response(200, json={
+            "id": "chat-recovered",
+            "choices": [{
+                "message": {"role": "assistant", "content": "Recovered."},
+                "finish_reason": "stop",
+            }],
+            "usage": {},
+        })
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(
+            instructions="You are ARC.",
+            context_limit=16_384,
+            max_tool_call_tokens=4_096,
+        )
+        result = agent.run("Create a website.")
+
+    assert request_count == 2
+    assert result.text == "Recovered."
+    assert any(
+        message.get("role") == "user"
+        and "not executed" in str(message.get("content", "")).lower()
+        for message in recovery_messages
+    )
+
+
+def test_tool_returning_ok_false_is_reported_as_failure(tmp_path):
+    from arc_v2_inference_client.agent import _tool_result_outcome
+
+    assert _tool_result_outcome('{"ok": false, "denied": true, "message": "blocked"}') == (
+        False, "blocked"
+    )
+    assert _tool_result_outcome('{"ok": true}') == (True, None)
+    assert _tool_result_outcome("plain text result") == (True, None)
+
+
 def test_runtime_event_stream_flushes_final_event_without_blank_terminator(tmp_path):
     event = {
         "event_id": "req-final:1", "request_id": "req-final", "sequence": 1,
