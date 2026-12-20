@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import mimetypes
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ class FileResult:
     warnings: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
     raw: dict[str, Any] = field(default_factory=dict)
+    request_id: str | None = None
 
 
 def _content_type(path: Path, mime_type: str) -> str:
@@ -77,7 +79,9 @@ class FileResource:
             common["file_base64"] = base64.b64encode(data).decode("ascii")
         if query is not None:
             common["query"] = query
-        raw = self.client.request("POST", "content/process", json_body=common)
+        request_id = uuid.uuid4().hex
+        raw = self.client.request("POST", "content/process", json_body=common,
+                                  headers={"X-ARC-Request-ID": request_id})
         digest = hashlib.sha256(data).hexdigest()
         result_digest = str(raw.get("source_sha256") or digest)
         if result_digest != digest:
@@ -89,6 +93,7 @@ class FileResource:
             supported=bool(raw.get("supported", True)), partial=bool(raw.get("partial", False)),
             warnings=tuple(str(item) for item in raw.get("warnings", [])),
             metadata=dict(raw.get("modality_metadata") or {}), raw=dict(raw),
+            request_id=request_id,
         )
 
     process = read
@@ -122,7 +127,9 @@ class AsyncFileResource(FileResource):
             common["file_base64"] = base64.b64encode(data).decode("ascii")
         if query is not None:
             common["query"] = query
-        raw = await self.client.request("POST", "content/process", json_body=common)
+        request_id = uuid.uuid4().hex
+        raw = await self.client.request("POST", "content/process", json_body=common,
+                                        headers={"X-ARC-Request-ID": request_id})
         digest = hashlib.sha256(data).hexdigest()
         result_digest = str(raw.get("source_sha256") or digest)
         if result_digest != digest:
@@ -134,6 +141,7 @@ class AsyncFileResource(FileResource):
             supported=bool(raw.get("supported", True)), partial=bool(raw.get("partial", False)),
             warnings=tuple(str(item) for item in raw.get("warnings", [])),
             metadata=dict(raw.get("modality_metadata") or {}), raw=dict(raw),
+            request_id=request_id,
         )
 
     process = read
