@@ -279,3 +279,9 @@ class AsyncSessionStore:
 
     async def import_session(self, *args: Any, **kwargs: Any) -> SessionRecord:
         return await asyncio.to_thread(self.sync_store.import_session, *args, **kwargs)
+
+    async def archive_blob(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return await asyncio.to_thread(self.sync_store.archive_blob, *args, **kwargs)
+
+    async def read_blob(self, *args: Any, **kwargs: Any) -> bytes:
+        return await asyncio.to_thread(self.sync_store.read_blob, *args, **kwargs)
