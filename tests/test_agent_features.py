@@ -601,10 +601,11 @@ def test_incomplete_native_tool_call_is_not_returned_as_success(tmp_path):
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal request_count
-        request_count += 1
-        if request_count == 2:
+        if request.url.path.endswith("/chat/completions"):
+            request_count += 1
+        if request_count == 2 and request.url.path.endswith("/chat/completions"):
             recovery_messages.extend(json.loads(request.content.decode()).get("messages", []))
-        if request_count == 1:
+        if request_count == 1 and request.url.path.endswith("/chat/completions"):
             return httpx.Response(200, json={
                 "id": "chat-incomplete",
                 "choices": [{
