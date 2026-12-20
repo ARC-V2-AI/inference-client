@@ -1086,6 +1086,6 @@ def test_large_native_tool_arguments_are_archived_after_execution_before_next_re
     assert observed["requests"] == 2
     assert observed["executed"] == payload
     assert observed["retained"]["path"] == "site.css"
-    assert "[ARC archived" in observed["retained"]["content"]
+    assert "[ARC compacted" in observed["retained"]["content"]
     assert len(observed["retained"]["content"]) < 500
     assert agent.messages[-3]["role"] == "assistant"
