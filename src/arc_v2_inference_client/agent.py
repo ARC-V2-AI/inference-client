@@ -44,6 +44,74 @@ def _event_worker() -> None:
 _EVENT_THREAD = threading.Thread(target=_event_worker, name="arc-agent-events", daemon=True)
 _EVENT_THREAD.start()
 
+_RUNTIME_EVENT_THREADS: set[threading.Thread] = set()
+_RUNTIME_EVENT_THREADS_LOCK = threading.Lock()
+_ASYNC_RUNTIME_EVENT_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _runtime_event_data(event: Any) -> AgentEvent:
+    """Normalize Runtime data without forwarding prompts or arbitrary result payloads."""
+    allowed_metrics = {
+        "prompt_tokens", "completion_tokens", "total_tokens", "queue_wait_ms",
+        "prompt_eval_ms", "ttft_ms", "itl_ms", "chunk_interval_ms",
+        "tokens_per_second", "duration_ms", "context_window",
+        "remaining_tokens", "utilization", "dropped_events",
+    }
+    details = {
+        key: value for key, value in dict(event.details or {}).items()
+        if key in allowed_metrics and isinstance(value, (str, int, float, bool, type(None)))
+    }
+    data = {
+        "request_id": event.request_id,
+        "event_id": event.event_id,
+        "sequence": event.sequence,
+        "timestamp": event.timestamp,
+        "stage": event.stage,
+        "status": event.status,
+        "message": event.message,
+        "details": details,
+    }
+    data.update({
+        key: value for key, value in dict(event.correlation or {}).items()
+        if key in {"client_id", "session_id", "context_id", "parent_request_id"}
+    })
+    return AgentEvent("runtime_" + event.type, data)
+
+
+def _subscribe_runtime_events(client: Any, request_id: str, sink: Any) -> None:
+    """Consume replayable ARC events in a background thread."""
+    def consume() -> None:
+        try:
+            for event in client.events.stream(request_id, after=0):
+                sink.append(_runtime_event_data(event))
+        except Exception as exc:
+            sink.append(AgentEvent("runtime_events_unavailable", {
+                "request_id": request_id, "error_type": type(exc).__name__,
+            }))
+        finally:
+            with _RUNTIME_EVENT_THREADS_LOCK:
+                _RUNTIME_EVENT_THREADS.discard(threading.current_thread())
+
+    thread = threading.Thread(target=consume, name=f"arc-events-{request_id[:8]}", daemon=True)
+    with _RUNTIME_EVENT_THREADS_LOCK:
+        _RUNTIME_EVENT_THREADS.add(thread)
+    thread.start()
+
+
+def _subscribe_async_runtime_events(client: Any, request_id: str, sink: Any) -> None:
+    async def consume() -> None:
+        try:
+            async for event in client.events.stream(request_id, after=0):
+                sink.append(_runtime_event_data(event))
+        except Exception as exc:
+            sink.append(AgentEvent("runtime_events_unavailable", {
+                "request_id": request_id, "error_type": type(exc).__name__,
+            }))
+
+    task = asyncio.create_task(consume())
+    _ASYNC_RUNTIME_EVENT_TASKS.add(task)
+    task.add_done_callback(_ASYNC_RUNTIME_EVENT_TASKS.discard)
+
 
 def _enqueue_event(callback: Any, event: AgentEvent) -> None:
     if callback is None:
@@ -68,7 +136,11 @@ def _enqueue_event(callback: Any, event: AgentEvent) -> None:
 
 
 def flush_agent_events() -> None:
-    """Wait for previously queued callback events; primarily useful in tests."""
+    """Wait briefly for replay readers and queued local callbacks."""
+    with _RUNTIME_EVENT_THREADS_LOCK:
+        threads = list(_RUNTIME_EVENT_THREADS)
+    for thread in threads:
+        thread.join(timeout=1.5)
     _EVENT_QUEUE.join()
 
 
