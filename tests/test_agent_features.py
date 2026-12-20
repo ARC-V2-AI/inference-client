@@ -59,6 +59,15 @@ def test_sqlite_session_store_persists_versioned_state_and_assets(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_async_session_store_resume_and_asset_helpers(tmp_path):
+    store = AsyncSessionStore(tmp_path / "async-resume.sqlite3")
+    record = await store.create({"messages": [{"role": "user", "content": "async"}]})
+    assert (await store.resume(record.id))["messages"][0]["content"] == "async"
+    asset = await store.archive_blob(b"async asset", suffix=".bin")
+    assert await store.read_blob(asset) == b"async asset"
+
+
+@pytest.mark.asyncio
 async def test_async_session_store_is_awaitable(tmp_path):
     store = AsyncSessionStore(tmp_path / "async.sqlite3")
     record = await store.create({"messages": []}, title="Async")
