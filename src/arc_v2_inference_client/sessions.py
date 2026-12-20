@@ -53,6 +53,10 @@ class SessionStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.assets_dir = self.path.parent / (self.path.stem + "_assets")
         self.assets_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.assets_dir.chmod(0o700)
+        except OSError:
+            pass
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -76,6 +80,10 @@ class SessionStore:
                 )
             """)
             db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC)")
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
 
     @staticmethod
     def _validate_state(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -224,6 +232,10 @@ class SessionStore:
             temporary = self.assets_dir / f".{digest}.{uuid.uuid4().hex}.tmp"
             try:
                 temporary.write_bytes(data)
+                try:
+                    temporary.chmod(0o600)
+                except OSError:
+                    pass
                 os.replace(temporary, path)
             finally:
                 temporary.unlink(missing_ok=True)
