@@ -204,7 +204,7 @@ def _parse_audio_chunk(line: str) -> AudioChunk | None:
         text = str(packet.get("text", ""))
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError("Runtime returned an incomplete TTS audio chunk") from exc
-    if sample_rate <= 0 or sequence < 0 or len(audio) % 2:
+    if sample_rate <= 0 or sequence < 0 or not audio or len(audio) % 2:
         raise RuntimeError("Runtime returned invalid PCM audio metadata")
     return AudioChunk(
         audio=audio,
