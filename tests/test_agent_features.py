@@ -504,9 +504,12 @@ def test_runtime_event_stream_flushes_final_event_without_blank_terminator(tmp_p
 def test_compaction_summary_parser_accepts_markdown_fenced_json():
     from arc_v2_inference_client.agent import _extract_json_object
 
-    parsed = _extract_json_object(
-        'Here is the summary:\\n```json\\n{"goal":"Fix Tetris","constraints":[],"important_facts":[],"decisions":[],"completed_tasks":[],"open_tasks":[],"next_action":"Run the game"}\\n```'
-    )
+    fenced = chr(10).join([
+        "```json",
+        '{"goal":"Fix Tetris","constraints":[],"important_facts":[],"decisions":[],"completed_tasks":[],"open_tasks":[],"next_action":"Run the game"}',
+        "```",
+    ])
+    parsed = _extract_json_object(fenced)
     assert parsed["goal"] == "Fix Tetris"
     assert parsed["next_action"] == "Run the game"
 
@@ -524,7 +527,7 @@ def test_compaction_summary_parser_rejects_truncated_json():
     from arc_v2_inference_client.agent import _extract_json_object
 
     with pytest.raises(ValueError, match="complete JSON object"):
-        _extract_json_object('```json\\n{"goal":"Fix the game","constraints":[')
+        _extract_json_object(chr(10).join(["```json", '{"goal":"Fix the game","constraints":[']))
 
 
 def test_deterministic_compaction_fallback_preserves_recent_user_context():
@@ -545,7 +548,7 @@ def test_deterministic_compaction_fallback_preserves_recent_user_context():
 
 
 def test_compact_uses_deterministic_fallback_when_model_json_is_invalid(tmp_path):
-    summary_response = '```json\\n{"goal":"Fix Tetris","constraints":['
+    summary_response = chr(10).join(["```json", '{"goal":"Fix Tetris","constraints":['])
 
     def runtime_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/v1/chat/completions"):

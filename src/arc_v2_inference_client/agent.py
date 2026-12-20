@@ -353,10 +353,10 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     if not isinstance(text, str) or not text.strip():
         raise ValueError("summary response was empty")
 
-    source = text.strip().lstrip("\\ufeff")
+    source = text.strip().lstrip(chr(0xFEFF))
     candidates = [source]
     if source.startswith("```"):
-        first_newline = source.find("\\n")
+        first_newline = source.find(chr(10))
         if first_newline >= 0:
             fenced = source[first_newline + 1:]
             closing = fenced.rfind("```")
@@ -383,7 +383,7 @@ def _extract_json_object(text: str) -> dict[str, Any]:
             if in_string:
                 if escaped:
                     escaped = False
-                elif character == "\\\\":
+                elif character == chr(92):
                     escaped = True
                 elif character == '"':
                     in_string = False
@@ -422,7 +422,7 @@ def _summary_message_excerpt(message: Mapping[str, Any], max_chars: int = 420) -
                     fragments.append(value)
                 elif part.get("type") in {"image", "input_image", "audio", "video"}:
                     fragments.append(f"[{part.get('type')} content]")
-        text = "\\n".join(fragments)
+        text = chr(10).join(fragments)
     elif content is None:
         text = ""
     else:
@@ -456,11 +456,11 @@ def _fallback_summary(messages: list[dict[str, Any]], reason: str) -> dict[str, 
         "decisions": [],
         "completed_tasks": [],
         "open_tasks": [
-            "Review the archived conversation when older task details are needed."
+            "Older context may be incomplete in this deterministic fallback summary."
         ],
         "next_action": (
-            "Continue from the most recent user request. Older messages are preserved "
-            "in the archived transcript and can be consulted when relevant."
+            "Continue from the most recent user request and ask for missing details "
+            "only when they are necessary."
         ),
         "summary_source": "deterministic_fallback",
         "summary_warning": reason[:300],
