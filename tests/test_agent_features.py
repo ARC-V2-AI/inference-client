@@ -632,7 +632,7 @@ def test_incomplete_native_tool_call_is_not_returned_as_success(tmp_path):
     assert result.text == "Recovered."
     assert any(
         message.get("role") == "user"
-        and "incomplete native tool call" in str(message.get("content", "")).lower()
+        and "not executed" in str(message.get("content", "")).lower()
         for message in agent.messages
     )
 
