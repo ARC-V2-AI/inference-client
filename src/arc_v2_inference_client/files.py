@@ -45,6 +45,71 @@ def _content_type(path: Path, mime_type: str) -> str:
     return "text"
 
 
+def _media_kind(path: Path, data: bytes, mime_type: str) -> str | None:
+    suffix = path.suffix.casefold()
+    if mime_type.startswith("image/") or suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}:
+        return "image"
+    if mime_type.startswith("audio/") or suffix in {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac", ".opus"}:
+        return "audio"
+    if mime_type.startswith("video/") or suffix in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}:
+        return "video"
+    if data.startswith((b"\\x89PNG", b"\\xff\\xd8\\xff", b"GIF87a", b"GIF89a")):
+        return "image"
+    if data.startswith((b"ID3", b"fLaC", b"OggS")) or (len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE"):
+        return "audio"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video"
+    return None
+
+
+def _multimodal_message(kind: str, mime_type: str, data: bytes, query: str | None) -> list[dict[str, Any]]:
+    encoded = base64.b64encode(data).decode("ascii")
+    data_url = f"data:{mime_type};base64,{encoded}"
+    prompt = query or {
+        "image": "Describe this image and extract any visible text.",
+        "audio": "Transcribe this audio and summarize its content. Preserve important wording and names.",
+        "video": "Summarize this video, describing its important visual events and any spoken content.",
+    }[kind]
+    parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    if kind == "image":
+        parts.append({"type": "image_url", "image_url": {"url": data_url}})
+    elif kind == "audio":
+        parts.append({"type": "audio_url", "audio_url": {"url": data_url}})
+    else:
+        parts.append({"type": "video_url", "video_url": {"url": data_url}})
+    return parts
+
+
+def _check_media_capabilities(kind: str, raw: dict[str, Any]) -> None:
+    capabilities = dict(raw.get("capabilities") or {})
+    native = set(capabilities.get("native_input_modalities") or [])
+    supported = set(capabilities.get("input_modalities") or [])
+    audio_stt = raw.get("audio_stt") or {}
+    moonshine = bool(raw.get("moonshine_configured"))
+    if kind == "image" and "image" not in native:
+        raise ValueError("The loaded model has no native image capability; use a model with an image projector.")
+    if kind == "audio" and not ({"audio", "audio_transcription"} & (native | supported)) and not moonshine:
+        raise ValueError("The loaded Runtime has no native audio input or configured audio transcription fallback.")
+    if kind == "video" and not ({"video", "image"} & native):
+        raise ValueError("Video processing requires native video support or an image-capable model for frame sampling.")
+
+
+def _media_file_result(
+    source: Path, data: bytes, mime_type: str, kind: str, request_id: str,
+    response: Any,
+) -> FileResult:
+    warning = response.warning
+    raw = dict(response.raw)
+    return FileResult(
+        source=str(source.resolve()), filename=source.name, mime_type=mime_type,
+        detected_kind=kind, text=response.text, source_sha256=hashlib.sha256(data).hexdigest(),
+        source_size_bytes=len(data), supported=True, partial=bool(warning),
+        warnings=(warning,) if warning else (),
+        metadata={"route": "chat/completions", "model": response.model, "modality": kind},
+        raw=raw, request_id=request_id,
+    )
+
+
 class FileResource:
     """Read local files with filename/MIME hints and Runtime-authoritative parsing."""
 
@@ -64,6 +129,28 @@ class FileResource:
             raise ValueError(f"file is {size} bytes; configured limit is {self.max_bytes} bytes")
         data = source.read_bytes()
         mime_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+        media_kind = _media_kind(source, data, mime_type)
+        if media_kind is not None:
+            capabilities = self.client.runtime.capabilities()
+            _check_media_capabilities(media_kind, capabilities)
+            request_id = uuid.uuid4().hex
+            response = self.client.chat.create(
+                [{"role": "user", "content": _multimodal_message(media_kind, mime_type, data, query)}],
+                stream=False, _arc_request_id=request_id,
+            )
+            return _media_file_result(source, data, mime_type, media_kind, request_id, response)
+
+        media_kind = _media_kind(source, data, mime_type)
+        if media_kind is not None:
+            capabilities = await self.client.runtime.capabilities()
+            _check_media_capabilities(media_kind, capabilities)
+            request_id = uuid.uuid4().hex
+            response = await self.client.chat.create(
+                [{"role": "user", "content": _multimodal_message(media_kind, mime_type, data, query)}],
+                stream=False, _arc_request_id=request_id,
+            )
+            return _media_file_result(source, data, mime_type, media_kind, request_id, response)
+
         content_type = _content_type(source, mime_type)
         common: dict[str, Any] = {
             "filename": source.name, "mime_type": mime_type,
