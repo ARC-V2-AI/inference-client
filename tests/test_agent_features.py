@@ -364,3 +364,128 @@ def test_runtime_event_stream_replays_typed_events(tmp_path):
     assert len(events) == 1
     assert events[0].type == "request_completed"
     assert events[0].details["completion_tokens"] == 9
+
+
+def test_session_store_resume_and_extension_validation(tmp_path):
+    store = SessionStore(tmp_path / "resume.sqlite3")
+    record = store.create({"messages": [{"role": "user", "content": "resume me"}]})
+    assert store.resume(record.id)["messages"][0]["content"] == "resume me"
+
+    asset = store.archive_blob(b"payload", suffix=".json")
+    assert store.read_blob(asset) == b"payload"
+    unsafe = store.archive_blob(b"payload", suffix="/../../outside")
+    assert unsafe["uri"].endswith(".bin")
+    with pytest.raises(ValueError):
+        store.read_blob({"uri": "../outside"})
+
+
+def test_audio_signature_detection_uses_audio_kind(tmp_path):
+    from arc_v2_inference_client.files import _media_kind
+
+    audio = b"ID3" + b"\x00" * 24
+    assert _media_kind(tmp_path / "unknown.bin", audio, "application/octet-stream") == "audio"
+    png = b"\x89PNG\r\n\x1a\n"
+    assert _media_kind(tmp_path / "unknown.bin", png, "application/octet-stream") == "image"
+
+
+def test_compaction_validates_and_versions_task_summary(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            return httpx.Response(200, json={
+                "prompt_tokens": 10, "context_window": 4096,
+                "remaining_tokens": 4000, "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    summary = {
+        "goal": "Finish the ARC project",
+        "constraints": ["Keep public APIs stable"],
+        "important_facts": ["Runtime snapshots are temporary"],
+        "decisions": ["Client owns transcript"],
+        "completed_tasks": ["Created session model"],
+        "open_tasks": ["Finish documentation"],
+        "next_action": "Run integration tests",
+    }
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(instructions="Be concise.", compaction_enabled=False)
+        agent.restore_state({
+            "schema_version": 1,
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Old turn one"},
+                {"role": "assistant", "content": "Answer one"},
+                {"role": "user", "content": "Old turn two"},
+                {"role": "assistant", "content": "Answer two"},
+                {"role": "user", "content": "Recent turn"},
+            ],
+        })
+        result = agent.compact(summary=summary, keep_recent_turns=1)
+    assert result["compacted"] is True
+    assert agent.summary == summary
+    assert len(agent.summary_versions) == 1
+    assert agent.export_state()["summary_versions"][0]["summary"] == summary
+
+
+def test_restored_agent_does_not_duplicate_memory_identity(tmp_path):
+    identity_calls = 0
+
+    def runtime_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "chat-1",
+            "choices": [{"message": {"role": "assistant", "content": "ready"},
+                         "finish_reason": "stop"}],
+            "usage": {},
+        })
+
+    def memory_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal identity_calls
+        if request.url.path.endswith("/v1/memory/identity"):
+            identity_calls += 1
+            return httpx.Response(200, json={
+                "identity": "ARC assistant", "directives": "Protect core rules",
+            })
+        if request.url.path.endswith("/v1/memory/retrieve"):
+            return httpx.Response(200, json={"results": [], "count": 0})
+        return httpx.Response(200, json={})
+
+    with InferenceClient(
+        config=_config(tmp_path),
+        transport=httpx.MockTransport(runtime_handler),
+        memory_transport=httpx.MockTransport(memory_handler),
+    ) as client:
+        first = client.agent(instructions="You are ARC.", memory=True)
+        first.initialize()
+        state = first.export_state()
+
+        restored = client.agent(instructions="You are ARC.", memory=True)
+        restored.restore_state(state)
+        restored.initialize()
+
+    identity_messages = [
+        item for item in restored.messages
+        if item.get("role") == "system"
+        and isinstance(item.get("content"), str)
+        and item["content"].startswith("Trusted ARC identity and core directives:")
+    ]
+    assert identity_calls == 1
+    assert len(identity_messages) == 1
+
+
+def test_runtime_event_stream_flushes_final_event_without_blank_terminator(tmp_path):
+    event = {
+        "event_id": "req-final:1", "request_id": "req-final", "sequence": 1,
+        "event_type": "request_completed", "stage": "generation",
+        "status": "completed", "message": "done", "details": {},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=("data: " + json.dumps(event)).encode(),
+        )
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        events = list(client.events.stream("req-final"))
+    assert len(events) == 1
+    assert events[0].type == "request_completed"
