@@ -347,7 +347,7 @@ class AgentEvent:
     @property
     def details(self) -> JSON:
         value = self.data.get("details")
-        return dict(_mapping(value))
+        return dict(value) if isinstance(value, Mapping) else {}
 
 
 @dataclass(frozen=True, slots=True)
