@@ -122,7 +122,7 @@ def test_sync_audio_stream_yields_aligned_pcm_chunks():
 
 
 def test_sync_audio_stream_surfaces_mid_stream_error():
-    body = json.dumps({"type": "error", "error": "RuntimeError", "message": "failed"}) + "\\n"
+    body = json.dumps({"type": "error", "error": "RuntimeError", "message": "failed"}) + chr(10)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=body.encode("utf-8"))
