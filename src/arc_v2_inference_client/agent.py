@@ -1033,6 +1033,17 @@ class Agent:
                 })
             try:
                 result = child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
+                # The event callback is intentionally low-payload. Forward the
+                # retained full trace after completion so a UI can populate the
+                # expandable argument/result panels without leaking them through
+                # the ordinary live status callback.
+                if result.trace is not None:
+                    for trace_event in result.trace.events:
+                        if trace_event.type in {"tool_call_started", "tool_call_completed"}:
+                            self._emit_local_event(
+                                "subagent_" + trace_event.type,
+                                dict(trace_event.data or {}),
+                            )
                 try:
                     report = json.loads(result.text)
                 except (ValueError, TypeError):
