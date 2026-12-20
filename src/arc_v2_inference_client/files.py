@@ -55,7 +55,9 @@ def _media_kind(path: Path, data: bytes, mime_type: str) -> str | None:
         return "video"
     if data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
         return "image"
-    if data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
+    if data.startswith((b"ID3", b"fLaC", b"OggS")) or (
+        len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE"
+    ):
         return "audio"
     if len(data) >= 12 and data[4:8] == b"ftyp":
         return "video"
