@@ -30,9 +30,8 @@ class _TraceEvents(list[AgentEvent]):
         self.callback = callback
 
     def append(self, event: AgentEvent) -> None:
-        if not self.enabled:
-            return
-        super().append(event)
+        if self.enabled:
+            super().append(event)
         if self.callback is not None:
             self.callback(event)
 
@@ -256,6 +255,7 @@ class Agent:
         reasoning_effort: str | None = None,
         tool_error_mode: str = "message",
         trace_callback: Any = None,
+        event_callback: Any = None,
         title: str | None = None,
         memory: bool = False,
         memory_namespace: str = "default",
@@ -288,6 +288,7 @@ class Agent:
         }
         self.tool_error_mode = tool_error_mode
         self.trace_callback = trace_callback
+        self.event_callback = event_callback or trace_callback
         self.title = title  # retained as a constructor compatibility field; not stored by the server
         self.memory_enabled = bool(memory)
         self.memory_namespace = memory_namespace
@@ -318,9 +319,8 @@ class Agent:
     def warning(self) -> str | None:
         """Warning from the most recently completed agent response."""
         if self.last_result is None:
-            return None
-    
-        return self.last_result.response.warning
+            return self.memory_warning
+        return self.last_result.response.warning or self.memory_warning
 
     @property
     def messages(self) -> list[dict[str, Any]]:
@@ -510,7 +510,7 @@ class Agent:
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
         tool_definitions = [spec.definition() for spec in self.tools.values()]
-        trace_events = _TraceEvents(trace, self.trace_callback)
+        trace_events = _TraceEvents(trace, self.event_callback)
         if trace:
             trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
 
@@ -521,6 +521,7 @@ class Agent:
                 request["tool_choice"] = self.tool_choice
             request_id = uuid.uuid4().hex
             self.last_request_id = request_id
+            trace_events.append(AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "inference"}))
             outgoing = pending_delta if self.runtime_context is not None else self._messages
             pending_delta = []
             if self.runtime_context is not None:
@@ -578,6 +579,7 @@ class Agent:
             received: list[StreamEvent] = []
             request_id = uuid.uuid4().hex
             self.last_request_id = request_id
+            trace_events.append(AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "inference"}))
             outgoing = pending_delta if self.runtime_context is not None else self._messages
             pending_delta = []
             stream = (
@@ -696,6 +698,12 @@ class AsyncAgent:
     @property
     def messages(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self._messages)
+
+    @property
+    def warning(self) -> str | None:
+        if self.last_result is not None and self.last_result.response.warning:
+            return self.last_result.response.warning
+        return self.memory_warning
 
     def add_tools(self, tools: Iterable[Any]) -> None:
         for value in tools:
