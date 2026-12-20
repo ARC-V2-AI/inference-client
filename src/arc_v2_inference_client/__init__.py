@@ -22,7 +22,10 @@ from .runtime_resources import (
     AsyncRuntimeContext, AsyncRuntimeContextResource, AsyncRuntimeEventResource,
     RuntimeContext, RuntimeContextResource, RuntimeEvent, RuntimeEventResource,
 )
-from .python_tools import PythonToolExecution, PythonToolExecutor, PythonToolProgram, ToolCallAudit
+from .python_tools import (
+    PythonAgentRunResult, PythonToolExecution, PythonToolExecutor,
+    PythonToolProgram, ToolCallAudit,
+)
 from .tools import Tool, tool
 from .types import (
     AgentEvent,
@@ -78,6 +81,7 @@ __all__ = [
     "MemoryAPIError",
     "MemoryClient",
     "ModelInfo",
+    "PythonAgentRunResult",
     "PythonToolExecution",
     "PythonToolExecutor",
     "PythonToolProgram",
