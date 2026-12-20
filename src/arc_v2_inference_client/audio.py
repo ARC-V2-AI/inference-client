@@ -3,20 +3,80 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import AsyncIterator, Iterator
+from os import PathLike
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from ._shared import response_json
 from .errors import InferenceConnectionError, InferenceTimeoutError
-from .types import AudioChunk, AudioResult
+from .types import AudioChunk, AudioResult, AudioTranscriptionResult
+
+
+def _read_audio_source(
+    source: bytes | bytearray | memoryview | str | PathLike[str],
+) -> tuple[bytes, str]:
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        payload = bytes(source)
+        filename = "audio.wav"
+    elif isinstance(source, (str, PathLike)):
+        path = Path(source).expanduser()
+        payload = path.read_bytes()
+        filename = path.name or "audio.wav"
+    else:
+        raise TypeError("audio must be bytes or a local filesystem path")
+    if not payload:
+        raise ValueError("audio payload must not be empty")
+    if len(payload) > 20 * 1024 * 1024:
+        raise ValueError("audio payload exceeds the 20 MiB limit")
+    return payload, filename
+
+
+def _transcription_result(value: Any) -> AudioTranscriptionResult:
+    if not isinstance(value, dict):
+        raise RuntimeError("Runtime returned an invalid audio transcription response")
+    try:
+        text = str(value["text"])
+        language = str(value["language"])
+        provider = str(value.get("provider", "moonshine"))
+        sample_rate = int(value.get("sample_rate", 16_000))
+        duration_s = float(value.get("duration_s", 0.0))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("Runtime returned incomplete audio transcription metadata") from exc
+    if sample_rate <= 0 or duration_s < 0:
+        raise RuntimeError("Runtime returned invalid audio transcription metadata")
+    return AudioTranscriptionResult(
+        text=text,
+        language=language,
+        provider=provider,
+        sample_rate=sample_rate,
+        duration_s=duration_s,
+    )
 
 
 class AudioResource:
-    """Local audio synthesis and provider inspection."""
+    """Local audio transcription, synthesis and provider inspection."""
 
     def __init__(self, client: Any) -> None:
         self.client = client
+
+    def transcribe(
+        self,
+        audio: bytes | bytearray | memoryview | str | PathLike[str],
+        *,
+        language: str | None = None,
+    ) -> AudioTranscriptionResult:
+        """Transcribe a local audio file or byte payload to plain text."""
+        payload, filename = _read_audio_source(audio)
+        request: dict[str, Any] = {
+            "audio": base64.b64encode(payload).decode("ascii"),
+            "filename": filename,
+        }
+        if language is not None:
+            request["language"] = language
+        result = self.client.request("POST", "audio/transcriptions", json_body=request)
+        return _transcription_result(result)
 
     def synthesize(
         self,
@@ -93,10 +153,27 @@ class AudioResource:
 
 
 class AsyncAudioResource:
-    """Asynchronous local audio synthesis and provider inspection."""
+    """Asynchronous local audio transcription, synthesis and provider inspection."""
 
     def __init__(self, client: Any) -> None:
         self.client = client
+
+    async def transcribe(
+        self,
+        audio: bytes | bytearray | memoryview | str | PathLike[str],
+        *,
+        language: str | None = None,
+    ) -> AudioTranscriptionResult:
+        """Asynchronously transcribe a local audio file or byte payload."""
+        payload, filename = _read_audio_source(audio)
+        request: dict[str, Any] = {
+            "audio": base64.b64encode(payload).decode("ascii"),
+            "filename": filename,
+        }
+        if language is not None:
+            request["language"] = language
+        result = await self.client.request("POST", "audio/transcriptions", json_body=request)
+        return _transcription_result(result)
 
     async def synthesize(
         self,
