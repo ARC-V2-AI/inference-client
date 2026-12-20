@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from .audio import AsyncAudioResource, AudioResource
 from ._shared import (
     chat_payload,
     parse_sse_data,
@@ -86,6 +87,7 @@ class InferenceClient:
         self.chat = _ChatResource(self)
         self.completions = _CompletionResource(self)
         self.embeddings = _EmbeddingResource(self)
+        self.audio = AudioResource(self)
         self.models = _ModelsResource(self)
         self.model = _ModelResource(self)
         self.tokenizer = _TokenizerResource(self)
@@ -236,6 +238,7 @@ class AsyncInferenceClient:
         self.chat = _AsyncChatResource(self)
         self.completions = _AsyncCompletionResource(self)
         self.embeddings = _AsyncEmbeddingResource(self)
+        self.audio = AsyncAudioResource(self)
         self.models = _AsyncModelsResource(self)
         self.model = _AsyncModelResource(self)
         self.tokenizer = _AsyncTokenizerResource(self)
