@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import inspect
 import math
 import operator
 import re
@@ -58,6 +59,13 @@ class PythonToolExecution:
     calls: tuple[ToolCallAudit, ...]
     validation: dict[str, Any]
     duration_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class PythonAgentRunResult:
+    program: PythonToolProgram
+    execution: PythonToolExecution
+    answer: Any
 
 
 _BINOPS = {
@@ -242,11 +250,21 @@ class _Interpreter:
             return format(await self._expr(node.value), node.format_spec and await self._expr(node.format_spec) or "")
         raise ToolExecutionError(f"unsupported expression: {type(node).__name__}")
 
-    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+    async def _call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         self._tick()
         started = time.perf_counter()
         try:
-            result = await self.tools[name].aexecute(json.dumps(arguments, ensure_ascii=False))
+            spec = self.tools[name]
+            payload = json.dumps(arguments, ensure_ascii=False)
+            remaining = max(0.001, self.timeout_s - (time.monotonic() - self.started))
+            if inspect.iscoroutinefunction(spec.function):
+                result = await asyncio.wait_for(spec.aexecute(payload), timeout=remaining)
+            else:
+                # A blocking synchronous tool must not freeze the interpreter's
+                # event loop; timeouts bound the SDK wait, not arbitrary tool side effects.
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(spec.execute, payload), timeout=remaining
+                )
             self.calls.append(ToolCallAudit(name, arguments, result, True,
                 (time.perf_counter()-started)*1000))
             try:
