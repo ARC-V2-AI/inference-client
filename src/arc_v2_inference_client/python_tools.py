@@ -32,7 +32,7 @@ class PythonToolProgram:
         value = text.strip()
         if value.startswith("```"):
             match = re.fullmatch(
-                r"```[ \\t]*(python|py)[ \\t]*\\r?\\n(.*?)\\r?\\n```",
+                r"```[ \t]*(python|py)[ \t]*\r?\n(.*?)\r?\n```",
                 value,
                 flags=re.IGNORECASE | re.DOTALL,
             )
