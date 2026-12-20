@@ -80,6 +80,37 @@ class ToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class AudioChunk:
+    """One PCM audio chunk from a streamed TTS response."""
+
+    audio: bytes
+    sample_rate: int
+    provider: str
+    voice: str
+    text: str
+    sequence: int
+
+    @property
+    def duration_s(self) -> float:
+        # Mono signed 16-bit PCM contains two bytes per sample.
+        return len(self.audio) / (2 * self.sample_rate)
+
+
+@dataclass(frozen=True, slots=True)
+class AudioResult:
+    """Synthesized audio bytes and the provider metadata returned by Runtime."""
+
+    audio: bytes
+    sample_rate: int | None = None
+    provider: str = "unknown"
+    voice: str = ""
+    content_type: str = "audio/wav"
+
+    def __bytes__(self) -> bytes:
+        return self.audio
+
+
+@dataclass(frozen=True, slots=True)
 class ChatResponse:
     """Typed convenience view over a runtime/OpenAI-compatible response."""
 

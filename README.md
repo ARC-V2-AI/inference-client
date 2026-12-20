@@ -6,7 +6,7 @@
 
 </div>
 
-The client provides stateless chat/completion requests, streaming, token/context inspection, runtime resource controls, embeddings, sync/async Agents, persistent local sessions, task Notes, automatic file ingestion, validated Python tool orchestration and Runtime lifecycle events. The Client owns the durable Agent transcript; Runtime contexts are optional inference accelerators and ARC Memory remains a separate service.
+The client provides stateless chat/completion requests, streaming, token/context inspection, runtime resource controls, embeddings, local speech synthesis, sync/async Agents, persistent local sessions, task Notes, automatic file ingestion, validated Python tool orchestration and Runtime lifecycle events. The Client owns the durable Agent transcript; Runtime contexts are optional inference accelerators and ARC Memory remains a separate service.
 
 ## Contents
 
@@ -19,6 +19,7 @@ The client provides stateless chat/completion requests, streaming, token/context
 - [Runtime contexts and events](#runtime-contexts-and-events)
 - [Streaming](#streaming)
 - [Embeddings](#embeddings)
+- [Speech synthesis](#speech-synthesis)
 - [Configuration](#configuration)
 - [API surface](#api-surface)
 - [Documentation](#documentation)
@@ -200,6 +201,33 @@ query_embedding = client.embeddings.create(
 
 The runtime returns HTTP 503 when a dedicated embedding model is not configured and fallback is disabled.
 
+## Speech synthesis
+
+The Runtime can synthesize local WAV audio through Moonshine Voice. The SDK
+returns the audio bytes together with provider metadata; it does not play audio
+automatically, so applications can route it to their own playback device.
+
+```python
+with InferenceClient() as client:
+    speech = client.audio.synthesize(
+        "Hallo! This is ARC speaking.",
+        language="de",
+    )
+    print(speech.provider, speech.voice, speech.sample_rate)
+    with open("arc-response.wav", "wb") as file:
+        file.write(speech.audio)
+```
+
+The async client exposes the same API with `await client.audio.synthesize(...)`.
+Use `client.audio.stream(...)` (or `async for` on the async client) to consume
+JSONL audio chunks. Each `AudioChunk` contains PCM16 bytes, sample rate, provider,
+voice, sequence number and the text associated with the chunk. The SDK does not
+play audio automatically; applications control buffering and playback.
+
+Use `client.audio.providers()` to inspect STT/TTS providers, available
+languages and loaded voice state. Language is selected per request; the SDK
+can segment mixed German/English responses and synthesize the segments in order.
+
 ## Runtime resource inspection
 
 ```python
@@ -253,6 +281,9 @@ not load `.env` files automatically.
 | `client.chat.create(...)` | `POST /v1/chat/completions` | Stateless chat and streaming |
 | `client.completions.create(...)` | `POST /v1/completions` | Text completion |
 | `client.embeddings.create(...)` | `POST /v1/embeddings` | Embeddings |
+| `client.audio.synthesize(...)` | `POST /v1/audio/speech` | Local TTS WAV bytes and provider metadata |
+| `client.audio.stream(...)` | `POST /v1/audio/speech` | Stream JSONL PCM audio chunks with text alignment |
+| `client.audio.providers()` | `GET /v1/runtime/audio/providers` | STT/TTS provider status |
 | `client.files.read(path)` | `POST /v1/content/process` or multimodal chat | Automatic file ingestion |
 | `client.sessions.*` | Local SQLite | Durable transcript sessions |
 | `client.contexts.create(...)` | `POST /v1/runtime/contexts` | Retained Runtime context |

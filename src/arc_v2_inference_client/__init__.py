@@ -1,6 +1,7 @@
 """Client SDK for the ARC V2 inference-runtime service."""
 
 from .agent import Agent, AsyncAgent
+from .audio import AsyncAudioResource, AudioResource
 from .client import AsyncInferenceClient, InferenceClient
 from .config import ClientConfig
 from .errors import (
@@ -28,6 +29,8 @@ from .python_tools import (
 )
 from .tools import Tool, tool
 from .types import (
+    AudioChunk,
+    AudioResult,
     AgentEvent,
     AgentResult,
     AgentTrace,
@@ -48,6 +51,10 @@ __version__ = "3.3.0"
 
 __all__ = [
     "Agent",
+    "AudioResource",
+    "AsyncAudioResource",
+    "AudioResult",
+    "AudioChunk",
     "AgentEvent",
     "AgentLoopError",
     "AgentResult",
