@@ -687,6 +687,9 @@ class Agent:
             generation_messages[system_index]["content"] = existing + "\\n\\n" + protocol
         request_id = uuid.uuid4().hex
         self.last_request_id = request_id
+        _TraceEvents(False, self.event_callback).append(
+            AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "python_program_generation"})
+        )
         response = self.client.chat.create(
             generation_messages, stream=False, _arc_request_id=request_id,
             _arc_client_id=self.client_id, _arc_session_id=self.session_id, **kwargs,
@@ -697,7 +700,20 @@ class Agent:
             self.tools.values(), max_steps=max_steps,
             max_iterations=max_program_iterations, timeout_s=timeout_s,
         )
-        execution = executor.execute(program)
+        try:
+            execution = executor.execute(program)
+        except Exception as exc:
+            self._record_tool_event({
+                "type": "python_program_failed", "error": str(exc),
+                "validation": executor.last_validation or {},
+                "calls": [asdict(item) for item in executor.last_calls],
+            })
+            raise
+        self._record_tool_event({
+            "type": "python_program_validated", "valid": True,
+            "repairs": execution.validation.get("repairs", []),
+            "diagnostics": execution.validation.get("diagnostics", []),
+        })
         audits = [asdict(item) for item in execution.calls]
         for audit in audits:
             self._record_tool_event(audit)
@@ -720,7 +736,7 @@ class Agent:
         answer = self.run(
             "Use the Python orchestration result above to complete the original request. "
             "Do not repeat the program; explain the result clearly.",
-            trace=trace,
+            trace=trace, **kwargs,
         )
         return PythonAgentRunResult(program, execution, answer)
 
@@ -1255,6 +1271,9 @@ class AsyncAgent:
             generation_messages[system_index]["content"] = existing + "\\n\\n" + protocol
         request_id = uuid.uuid4().hex
         self.last_request_id = request_id
+        _TraceEvents(False, self.event_callback).append(
+            AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "python_program_generation"})
+        )
         response = await self.client.chat.create(
             generation_messages, stream=False, _arc_request_id=request_id,
             _arc_client_id=self.client_id, _arc_session_id=self.session_id, **kwargs,
@@ -1265,10 +1284,23 @@ class AsyncAgent:
             self.tools.values(), max_steps=max_steps,
             max_iterations=max_program_iterations, timeout_s=timeout_s,
         )
-        execution = await executor.aexecute(program)
+        try:
+            execution = await executor.aexecute(program)
+        except Exception as exc:
+            await self._record_tool_event({
+                "type": "python_program_failed", "error": str(exc),
+                "validation": executor.last_validation or {},
+                "calls": [asdict(item) for item in executor.last_calls],
+            })
+            raise
+        await self._record_tool_event({
+            "type": "python_program_validated", "valid": True,
+            "repairs": execution.validation.get("repairs", []),
+            "diagnostics": execution.validation.get("diagnostics", []),
+        })
         audits = [asdict(item) for item in execution.calls]
         for audit in audits:
-            self._record_tool_event(audit)
+            await self._record_tool_event(audit)
         payload = {
             "ok": True, "result": execution.result, "calls": audits,
             "repairs": execution.validation.get("repairs", []),
@@ -1290,7 +1322,7 @@ class AsyncAgent:
         answer = await self.run(
             "Use the Python orchestration result above to complete the original request. "
             "Do not repeat the program; explain the result clearly.",
-            trace=trace,
+            trace=trace, **kwargs,
         )
         return PythonAgentRunResult(program, execution, answer)
 
