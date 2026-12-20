@@ -502,6 +502,9 @@ class Agent:
         """Current local working transcript (mutable copy)."""
         return copy.deepcopy(self._messages)
 
+    def _emit_local_event(self, event_type: str, data: Mapping[str, Any] | None = None) -> None:
+        _enqueue_event(self.event_callback, AgentEvent(event_type, dict(data or {})))
+
     def flush_events(self) -> None:
         """Wait for queued progress callbacks to finish."""
         flush_agent_events()
@@ -580,11 +583,21 @@ class Agent:
         record = (self.session_store.create(self.export_state(), title=title or self.title or "New conversation")
                   if identifier is None else self.session_store.save(identifier, self.export_state(), title=title))
         self.session_id, self.title = record.id, record.title
+        self._emit_local_event("session_saved", {
+            "stage": "session", "status": "completed", "session_id": record.id,
+        })
         return record
 
     def open_session(self, session_id: str) -> None:
         self.restore_state(self.session_store.open(session_id))
         self.session_id = session_id
+        self._ensure_memory_context()
+        self._emit_local_event("session_opened", {
+            "stage": "session", "status": "completed", "session_id": session_id,
+        })
+
+    def resume_session(self, session_id: str) -> None:
+        self.open_session(session_id)
 
     def attach_runtime_context(self, context: Any) -> None:
         self.runtime_context = context
@@ -600,6 +613,12 @@ class Agent:
         )
         self.attach_runtime_context(context)
         return context
+
+    def initialize(self) -> "Agent":
+        """Load trusted ARC identity/directives explicitly; otherwise this is lazy on first run."""
+        self._ensure_memory_context()
+        self._emit_local_event("agent_initialized", {"stage": "agent", "status": "completed"})
+        return self
 
     def _ensure_memory_context(self) -> None:
         if not self.memory_enabled or self._memory_initialized:
@@ -624,6 +643,9 @@ class Agent:
         self._ensure_memory_context()
         blocks = [prompt]
         if self.notes.reminder_due():
+            self._emit_local_event("note_reminder_due", {
+                "stage": "notes", "status": "pending", "note_count": len(self.notes.serialize().get("notes", [])),
+            })
             blocks.append("Task notes are available; call notes.read or notes.search for relevant details.")
         if self.memory_enabled:
             try:
@@ -710,6 +732,9 @@ class Agent:
                      tools: Iterable[Any] = (), **kwargs: Any) -> dict[str, Any]:
         # Persist the main logical state before switching active inference work.
         self.save()
+        self._emit_local_event("subagent_requested", {
+            "stage": "subagent", "status": "running", "task_characters": len(prompt),
+        })
         parent_context = self.runtime_context
         parent_suspended = False
         if parent_context is not None:
@@ -762,6 +787,10 @@ class Agent:
                 "completed_at": time.time(),
             })
             self.save()
+            self._emit_local_event("subagent_completed", {
+                "stage": "subagent",
+                "status": "failed" if normalized_report.get("limitations") else "completed",
+            })
             return normalized_report
         finally:
             if child_context is not None:
@@ -1214,6 +1243,9 @@ class AsyncAgent:
     def messages(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self._messages)
 
+    def _emit_local_event(self, event_type: str, data: Mapping[str, Any] | None = None) -> None:
+        _enqueue_event(self.event_callback, AgentEvent(event_type, dict(data or {})))
+
     @property
     def warning(self) -> str | None:
         if self.last_result is not None and self.last_result.response.warning:
@@ -1300,11 +1332,21 @@ class AsyncAgent:
         record = (await self.session_store.create(self.export_state(), title=title or self.title or "New conversation")
                   if identifier is None else await self.session_store.save(identifier, self.export_state(), title=title))
         self.session_id, self.title = record.id, record.title
+        self._emit_local_event("session_saved", {
+            "stage": "session", "status": "completed", "session_id": record.id,
+        })
         return record
 
     async def open_session(self, session_id: str) -> None:
         self.restore_state(await self.session_store.open(session_id))
         self.session_id = session_id
+        await self._ensure_memory_context()
+        self._emit_local_event("session_opened", {
+            "stage": "session", "status": "completed", "session_id": session_id,
+        })
+
+    async def resume_session(self, session_id: str) -> None:
+        await self.open_session(session_id)
 
     def attach_runtime_context(self, context: Any) -> None:
         self.runtime_context = context
@@ -1320,6 +1362,12 @@ class AsyncAgent:
         )
         self.attach_runtime_context(context)
         return context
+
+    async def initialize(self) -> "AsyncAgent":
+        """Load trusted ARC identity/directives explicitly; otherwise this is lazy on first run."""
+        await self._ensure_memory_context()
+        self._emit_local_event("agent_initialized", {"stage": "agent", "status": "completed"})
+        return self
 
     async def _ensure_memory_context(self) -> None:
         if not self.memory_enabled or self._memory_initialized:
@@ -1344,6 +1392,9 @@ class AsyncAgent:
         await self._ensure_memory_context()
         blocks = [prompt]
         if self.notes.reminder_due():
+            self._emit_local_event("note_reminder_due", {
+                "stage": "notes", "status": "pending", "note_count": len(self.notes.serialize().get("notes", [])),
+            })
             blocks.append("Task notes are available; call notes.read or notes.search for relevant details.")
         if self.memory_enabled:
             try:
@@ -1433,6 +1484,9 @@ class AsyncAgent:
                            tools: Iterable[Any] = (), **kwargs: Any) -> dict[str, Any]:
         # Persist the main logical state before switching active inference work.
         await self.save()
+        self._emit_local_event("subagent_requested", {
+            "stage": "subagent", "status": "running", "task_characters": len(prompt),
+        })
         parent_context = self.runtime_context
         parent_suspended = False
         if parent_context is not None:
@@ -1485,6 +1539,10 @@ class AsyncAgent:
                 "completed_at": time.time(),
             })
             await self.save()
+            self._emit_local_event("subagent_completed", {
+                "stage": "subagent",
+                "status": "failed" if normalized_report.get("limitations") else "completed",
+            })
             return normalized_report
         finally:
             if child_context is not None:
