@@ -858,14 +858,14 @@ class Agent:
             identity = self.client.memory.identity()
             parts = []
             if identity.get("identity"):
-                parts.append("Identity:\\n" + str(identity["identity"]))
+                parts.append("Identity:\n" + str(identity["identity"]))
             if identity.get("directives"):
-                parts.append("Core directives:\\n" + str(identity["directives"]))
+                parts.append("Core directives:\n" + str(identity["directives"]))
             if parts:
                 memory_content = (
                     _MEMORY_CONTEXT_PREFIX
-                    + "\\n"
-                    + "\\n\\n".join(parts)
+                    + "\n"
+                    + "\n\n".join(parts)
                 )
                 if self._messages and self._messages[0].get("role") == "system":
                     _append_system_content(self._messages[0], memory_content)
@@ -1852,14 +1852,14 @@ class AsyncAgent:
             identity = await self.client.memory.identity()
             parts = []
             if identity.get("identity"):
-                parts.append("Identity:\\n" + str(identity["identity"]))
+                parts.append("Identity:\n" + str(identity["identity"]))
             if identity.get("directives"):
-                parts.append("Core directives:\\n" + str(identity["directives"]))
+                parts.append("Core directives:\n" + str(identity["directives"]))
             if parts:
                 memory_content = (
                     _MEMORY_CONTEXT_PREFIX
-                    + "\\n"
-                    + "\\n\\n".join(parts)
+                    + "\n"
+                    + "\n\n".join(parts)
                 )
                 if self._messages and self._messages[0].get("role") == "system":
                     _append_system_content(self._messages[0], memory_content)
