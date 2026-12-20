@@ -52,3 +52,18 @@ def test_sandbox_fails_closed_when_bwrap_is_missing(tmp_path, monkeypatch):
 def test_sandbox_resource_limits_are_validated():
     with pytest.raises(ValueError):
         SandboxLimits(timeout_s=0)
+
+
+
+def test_sandbox_shared_network_is_explicit_and_opt_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
+    isolated = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
+    assert isolated.status()["network"] == "disabled"
+    assert "--share-net" not in isolated.build_command(["python3", "--version"])
+    isolated.close()
+
+    shared = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap", share_network=True)
+    command = shared.build_command(["python3", "--version"])
+    assert shared.status()["network"] == "shared with host"
+    assert command.index("--share-net") > command.index("--unshare-all")
+    shared.close()

@@ -320,6 +320,62 @@ def _tool_result_outcome(value: Any) -> tuple[bool, str | None]:
     return True, None
 
 
+_MAX_RETAINED_TOOL_ARGUMENT_CHARS = 8_000
+
+
+def _archive_large_argument_values(value: Any, archive_blob: Any) -> Any:
+    """Compact oversized arguments only in retained history, never in the live tool call."""
+    if isinstance(value, str):
+        if len(value) <= _MAX_RETAINED_TOOL_ARGUMENT_CHARS:
+            return value
+        try:
+            reference = archive_blob(value.encode("utf-8"), suffix=".txt")
+            uri = str(reference.get("uri", "session asset"))
+        except Exception:
+            uri = "session archive unavailable"
+        return (
+            f"[ARC compacted an already-dispatched {len(value)}-character tool argument; "
+            f"original: {uri}. Do not reproduce or replay this payload. "
+            "Use the tool result and, when applicable, read_file on its returned workspace path.]"
+        )
+    if isinstance(value, Mapping):
+        return {
+            str(key): _archive_large_argument_values(item, archive_blob)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_archive_large_argument_values(item, archive_blob) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_archive_large_argument_values(item, archive_blob) for item in value)
+    return value
+
+
+def _archive_tool_call_message(message: Mapping[str, Any], archive_blob: Any) -> dict[str, Any]:
+    """Keep the original call executable but retain only bounded arguments in history."""
+    retained = copy.deepcopy(dict(message))
+    for call in retained.get("tool_calls") or []:
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function")
+        if not isinstance(function, dict):
+            continue
+        raw_arguments = function.get("arguments")
+        if isinstance(raw_arguments, str):
+            try:
+                arguments = json.loads(raw_arguments)
+            except (json.JSONDecodeError, TypeError):
+                continue
+        elif isinstance(raw_arguments, Mapping):
+            arguments = dict(raw_arguments)
+        else:
+            continue
+        compacted = _archive_large_argument_values(arguments, archive_blob)
+        function["arguments"] = json.dumps(
+            compacted, ensure_ascii=False, separators=(",", ":"), default=str
+        )
+    return retained
+
+
 def _increase_tool_call_budget(params: dict[str, Any]) -> int:
     """Increase a truncated tool budget without consuming the entire context."""
     context_limit = int(params.get("context_limit") or 16_384)
@@ -953,6 +1009,10 @@ class Agent:
 
     def _record_tool_event(self, event: Mapping[str, Any], *, max_result_chars: int = 12000) -> None:
         value = copy.deepcopy(dict(event))
+        if isinstance(value.get("arguments"), Mapping):
+            value["arguments"] = _archive_large_argument_values(
+                value["arguments"], self.session_store.archive_blob
+            )
         result = value.get("result")
         if isinstance(result, str) and len(result) > max_result_chars:
             reference = self.session_store.archive_blob(result.encode("utf-8"), suffix=".txt")
@@ -1465,6 +1525,10 @@ class Agent:
                 continue
 
             assistant_message = response.message
+            if response.tool_calls:
+                assistant_message = _archive_tool_call_message(
+                    assistant_message, self.session_store.archive_blob
+                )
             self._messages.append(assistant_message)
             if not response.tool_calls:
                 parsed = _parse_structured(response.text, response_model)
@@ -1686,7 +1750,11 @@ class Agent:
                 yield event
                 yield recovery_event
                 continue
-            self._messages.append(response.message)
+            retained_message = (
+                _archive_tool_call_message(response.message, self.session_store.archive_blob)
+                if response.tool_calls else response.message
+            )
+            self._messages.append(retained_message)
             if trace:
                 trace_events.append(AgentEvent("model_response", {
                     "iteration": iteration,
@@ -2037,6 +2105,12 @@ class AsyncAgent:
 
     async def _record_tool_event(self, event: Mapping[str, Any], *, max_result_chars: int = 12000) -> None:
         value = copy.deepcopy(dict(event))
+        if isinstance(value.get("arguments"), Mapping):
+            value["arguments"] = await asyncio.to_thread(
+                _archive_large_argument_values,
+                value["arguments"],
+                self.session_store.sync_store.archive_blob,
+            )
         result = value.get("result")
         if isinstance(result, str) and len(result) > max_result_chars:
             reference = await asyncio.to_thread(
@@ -2490,6 +2564,12 @@ class AsyncAgent:
                 continue
 
             assistant_message = response.message
+            if response.tool_calls:
+                assistant_message = await asyncio.to_thread(
+                    _archive_tool_call_message,
+                    assistant_message,
+                    self.session_store.sync_store.archive_blob,
+                )
             self._messages.append(assistant_message)
             if trace:
                 trace_events.append(AgentEvent("model_response", {
@@ -2741,7 +2821,14 @@ class AsyncAgent:
                 yield event
                 yield recovery_event
                 continue
-            self._messages.append(response.message)
+            retained_message = (
+                await asyncio.to_thread(
+                    _archive_tool_call_message,
+                    response.message,
+                    self.session_store.sync_store.archive_blob,
+                ) if response.tool_calls else response.message
+            )
+            self._messages.append(retained_message)
             if trace:
                 trace_events.append(AgentEvent("model_response", {
                     "iteration": iteration,
