@@ -33,7 +33,11 @@ class _TraceEvents(list[AgentEvent]):
         if self.enabled:
             super().append(event)
         if self.callback is not None:
-            self.callback(event)
+            try:
+                self.callback(event)
+            except Exception:
+                # UI callbacks are observational and must not break inference.
+                pass
 
 
 def _trace_snapshot(events: _TraceEvents, started_at: float, enabled: bool) -> AgentTrace | None:
@@ -511,8 +515,10 @@ class Agent:
             params.setdefault("response_format", {"type": "json_object"})
         tool_definitions = [spec.definition() for spec in self.tools.values()]
         trace_events = _TraceEvents(trace, self.event_callback)
+        trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
+        trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
-            trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
+            trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
 
         for iteration in range(1, self.max_iterations + 1):
             request = dict(params)
@@ -567,6 +573,7 @@ class Agent:
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
         trace_events = _TraceEvents(trace, self.trace_callback)
+        trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
 
@@ -651,7 +658,18 @@ class AsyncAgent:
         reasoning_effort: str | None = None,
         tool_error_mode: str = "message",
         trace_callback: Any = None,
+        event_callback: Any = None,
         title: str | None = None,
+        memory: bool = False,
+        memory_namespace: str = "default",
+        memory_limit: int = 5,
+        memory_max_chars: int = 3000,
+        enable_notes: bool = True,
+        notes_reminder_interval: int = 5,
+        notes: AgentNotes | None = None,
+        session_store: Any = None,
+        session_id: str | None = None,
+        runtime_context: Any = None,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1")
@@ -673,6 +691,7 @@ class AsyncAgent:
         }
         self.tool_error_mode = tool_error_mode
         self.trace_callback = trace_callback
+        self.event_callback = event_callback or trace_callback
         self.title = title
         self.memory_enabled = bool(memory)
         self.memory_namespace = memory_namespace
@@ -694,6 +713,10 @@ class AsyncAgent:
             self._messages.append({"role": "system", "content": self.instructions})
         self.last_result: AgentResult | None = None
         self.add_tools(tools)
+        if enable_notes and "notes" not in self.tools:
+            self.add_tools([make_notes_tool(self.notes)])
+        if self.memory_enabled and "memory" not in self.tools:
+            self.add_tools([make_memory_tool(self.client.memory, namespace=self.memory_namespace)])
 
     @property
     def messages(self) -> list[dict[str, Any]]:
@@ -886,6 +909,7 @@ class AsyncAgent:
             params.setdefault("response_format", {"type": "json_object"})
         tool_definitions = [spec.definition() for spec in self.tools.values()]
         trace_events = _TraceEvents(trace, self.trace_callback)
+        trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
 
@@ -896,6 +920,7 @@ class AsyncAgent:
                 request["tool_choice"] = self.tool_choice
             request_id = uuid.uuid4().hex
             self.last_request_id = request_id
+            trace_events.append(AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "inference"}))
             outgoing = pending_delta if self.runtime_context is not None else self._messages
             pending_delta = []
             if self.runtime_context is not None:
@@ -971,6 +996,7 @@ class AsyncAgent:
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
         trace_events = _TraceEvents(trace, self.trace_callback)
+        trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
 
@@ -983,6 +1009,7 @@ class AsyncAgent:
             received: list[StreamEvent] = []
             request_id = uuid.uuid4().hex
             self.last_request_id = request_id
+            trace_events.append(AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "inference"}))
             outgoing = pending_delta if self.runtime_context is not None else self._messages
             pending_delta = []
             stream = (
