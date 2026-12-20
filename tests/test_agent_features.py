@@ -601,3 +601,88 @@ def test_compact_uses_deterministic_fallback_when_model_json_is_invalid(tmp_path
     assert agent.summary["summary_source"] == "deterministic_fallback"
     assert "Make the game playable" in agent.summary["goal"]
     assert agent.context_warning is not None
+
+
+
+def test_agent_context_preflight_includes_tool_call_budget_and_schemas(tmp_path):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            captured.update(json.loads(request.content))
+            return httpx.Response(200, json={
+                "prompt_tokens": 100, "max_output_tokens": 2048,
+                "context_window": 8192, "remaining_tokens": 6000, "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    @tool
+    def inspect_file(path: str) -> str:
+        return path
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(
+            tools=[inspect_file], max_output_tokens=512,
+            max_tool_call_tokens=2048, reasoning_effort="medium",
+            compaction_enabled=False,
+        )
+        check = client.context.check(agent.messages, **agent._context_check_kwargs())
+
+    assert captured["max_tool_call_tokens"] == 2048
+    assert captured["reasoning_effort"] == "medium"
+    assert captured["tools"][0]["function"]["name"] == "inspect_file"
+    assert captured["tool_choice"] == "auto"
+    assert check.fits is True
+
+
+def test_create_runtime_context_seeds_full_transcript_and_clears_pending(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/runtime/contexts"):
+            calls.append(json.loads(request.content))
+            return httpx.Response(200, json={"context_id": "ctx-main"})
+        return httpx.Response(200, json={})
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(instructions="Main instructions.")
+        agent._pending_context_messages = [{"role": "user", "content": "pending"}]
+        context = agent.create_runtime_context()
+
+    assert context.id == "ctx-main"
+    assert calls[0]["messages"][0]["content"] == "Main instructions."
+    assert agent._pending_context_messages == []
+
+
+@pytest.mark.asyncio
+async def test_async_context_check_kwargs_include_tools_and_token_budget(tmp_path):
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            captured.update(json.loads(request.content))
+            return httpx.Response(200, json={
+                "prompt_tokens": 100, "max_output_tokens": 2048,
+                "context_window": 8192, "remaining_tokens": 6000, "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    @tool
+    def inspect_file(path: str) -> str:
+        return path
+
+    async def run():
+        async with AsyncInferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+            agent = client.agent(
+                tools=[inspect_file], max_output_tokens=512,
+                max_tool_call_tokens=2048, reasoning_effort="high",
+                compaction_enabled=False,
+            )
+            check = await client.context.check(agent.messages, **agent._context_check_kwargs())
+        return check
+
+    check = asyncio.run(run())
+    assert captured["max_tool_call_tokens"] == 2048
+    assert captured["reasoning_effort"] == "high"
+    assert captured["tools"][0]["function"]["name"] == "inspect_file"
+    assert check.fits is True

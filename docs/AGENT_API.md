@@ -226,3 +226,26 @@ and SSE frames are unchanged.
 
 Async Agent save/open/context creation are awaitable. See
 [Sessions](SESSIONS.md) for the persistence contract.
+
+
+## Context-aware budgets and subagent handoff
+
+The Agent constructor accepts `max_tool_call_tokens`, `subagent_context_limit` and
+`subagent_max_tool_call_tokens`. Context preflight includes the same tool schemas,
+tool choice, reasoning effort and token budgets as the request that follows it.
+This prevents a preflight result from reporting a fit while Runtime later reserves
+its larger default tool-call budget and rejects the actual request.
+
+Subagents inherit parent sampling and reasoning defaults. Their context size and
+tool-call output budget can be bounded independently. When a parent Runtime context
+exists, `run_subagent()` snapshots it to bounded host RAM, creates an independent
+child context, releases the child context after the task, and resumes the parent.
+The returned report includes `runtime_handoff` with actual suspend, child-release
+and resume results. Events are also emitted for each lifecycle step. A successful
+resume reports whether the prior KV snapshot was restored or the context had to be
+reconstructed from retained messages. Model weights stay loaded; only one live KV
+sequence is active in Runtime at a time.
+
+`create_runtime_context()` seeds the complete local transcript once and clears
+the pending-message delta queue, avoiding duplicate turns on the first retained
+context request.

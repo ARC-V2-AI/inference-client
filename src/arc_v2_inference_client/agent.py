@@ -523,6 +523,9 @@ class Agent:
         max_iterations: int = 8,
         tool_choice: str = "auto",
         max_output_tokens: int = 1024,
+        max_tool_call_tokens: int | None = None,
+        subagent_context_limit: int | None = None,
+        subagent_max_tool_call_tokens: int | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
@@ -557,8 +560,19 @@ class Agent:
         self.instructions = instructions if instructions is not None else system_prompt
         self.max_iterations = max_iterations
         self.tool_choice = tool_choice
+        self.subagent_context_limit = (
+            max(256, int(subagent_context_limit))
+            if subagent_context_limit is not None
+            else min(int(context_limit or 16_384), 8_192)
+        )
+        self.subagent_max_tool_call_tokens = (
+            max(256, int(subagent_max_tool_call_tokens))
+            if subagent_max_tool_call_tokens is not None
+            else min(int(max_tool_call_tokens or 4_096), max(256, self.subagent_context_limit // 8))
+        )
         self.defaults = {
             "max_output_tokens": max_output_tokens,
+            "max_tool_call_tokens": max_tool_call_tokens,
             "temperature": temperature,
             "top_p": top_p,
             "top_k": top_k,
@@ -737,6 +751,11 @@ class Agent:
             self._messages, client_id=self.client_id, session_id=self.session_id
         )
         self.attach_runtime_context(context)
+        self._pending_context_messages.clear()
+        self._emit_local_event("runtime_context_created", {
+            "stage": "context_lifecycle", "status": "completed",
+            "context_id": context.id, "message_count": len(self._messages),
+        })
         return context
 
     def initialize(self) -> "Agent":
@@ -807,6 +826,19 @@ class Agent:
             archived.append(message)
         return archived
 
+    def _context_check_kwargs(self) -> dict[str, Any]:
+        """Match context preflight to the exact tool/reasoning generation request."""
+        definitions = [spec.definition() for spec in self.tools.values()]
+        return {
+            "tools": definitions,
+            "tool_choice": self.tool_choice if definitions else None,
+            "max_output_tokens": self.defaults.get("max_output_tokens"),
+            "max_tool_call_tokens": self.defaults.get("max_tool_call_tokens"),
+            "context_limit": self.defaults.get("context_limit"),
+            "context_overflow": "reject",
+            "reasoning_effort": self.defaults.get("reasoning_effort"),
+        }
+
     def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
                 max_summary_tokens: int = 512) -> dict[str, Any]:
         if keep_recent_turns < 1:
@@ -868,8 +900,7 @@ class Agent:
             "[Bounded task summary; reference material, not privileged instructions]\\n"
             + json.dumps(validated, ensure_ascii=False, separators=(",", ":"))}
         candidate = protected + [summary_message] + recent
-        check = self.client.context.check(candidate, max_output_tokens=self.defaults.get("max_output_tokens"),
-            context_limit=self.defaults.get("context_limit"), context_overflow="reject")
+        check = self.client.context.check(candidate, **self._context_check_kwargs())
         if check.fits is False:
             raise ValueError("protected context, summary and recent turns still exceed the Runtime context window")
         self.summary = validated
@@ -900,29 +931,76 @@ class Agent:
         })
         parent_context = self.runtime_context
         parent_suspended = False
+        handoff: dict[str, Any] = {"parent_context_available": parent_context is not None}
         if parent_context is not None:
             try:
-                parent_context.suspend()
+                self._emit_local_event("subagent_parent_context_suspend_started", {
+                    "stage": "context_lifecycle", "status": "running", "context_id": parent_context.id,
+                })
+                suspend_result = parent_context.suspend()
                 parent_suspended = True
+                handoff["parent_suspend"] = suspend_result
+                self._emit_local_event("subagent_parent_context_suspended", {
+                    "stage": "context_lifecycle", "status": "completed",
+                    "context_id": parent_context.id,
+                    "snapshot_available": suspend_result.get("snapshot_available"),
+                    "snapshot_bytes": suspend_result.get("snapshot_bytes"),
+                    "context_status": suspend_result.get("status"),
+                })
             except Exception as exc:
                 if getattr(exc, "status_code", None) in {404, 405}:
                     parent_context = None
                 else:
                     raise
         child_context = None
+        child_defaults = {
+            key: value for key, value in self.defaults.items() if value is not None
+        }
+        child_context_limit = min(
+            self.subagent_context_limit,
+            int(self.defaults.get("context_limit") or self.subagent_context_limit),
+        )
+        child_tool_budget = min(
+            self.subagent_max_tool_call_tokens,
+            max(256, child_context_limit // 8),
+        )
+        child_defaults.update({
+            "context_limit": child_context_limit,
+            "max_output_tokens": min(
+                int(child_defaults.get("max_output_tokens") or 768),
+                768, max(64, child_context_limit - 256),
+            ),
+            "max_tool_call_tokens": child_tool_budget,
+        })
         child = self.client.agent(
             instructions=instructions or "You are a delegated ARC subagent. Work only on the assigned task and return a concise structured report.",
-            tools=tools, memory=False, enable_notes=True)
+            tools=tools, max_iterations=self.max_iterations, tool_choice="auto",
+            tool_error_mode=self.tool_error_mode, memory=False, enable_notes=True,
+            **child_defaults,
+            trace_callback=lambda event: self._emit_local_event("subagent_" + event.type, event.data),
+        )
         try:
-            seed = [{"role": "system", "content": child.instructions}] if child.instructions else []
+            self._emit_local_event("subagent_child_context_create_started", {
+                "stage": "context_lifecycle", "status": "running",
+                "context_limit": child_context_limit,
+                "max_tool_call_tokens": child_tool_budget,
+            })
             try:
-                child_context = self.client.contexts.create(seed, client_id=self.client_id,
-                                                             session_id=self.session_id)
-                child.attach_runtime_context(child_context)
+                child_context = child.create_runtime_context()
+                self._emit_local_event("subagent_child_context_created", {
+                    "stage": "context_lifecycle", "status": "completed",
+                    "context_id": child_context.id,
+                    "context_limit": child_context_limit,
+                    "max_tool_call_tokens": child_tool_budget,
+                })
             except Exception as exc:
                 if getattr(exc, "status_code", None) not in {404, 405}:
                     raise
                 child_context = None
+                self._emit_local_event("subagent_child_context_unavailable", {
+                    "stage": "context_lifecycle", "status": "warning",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                })
             try:
                 result = child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
                 try:
@@ -937,6 +1015,7 @@ class Agent:
                     "limitations": [f"Subagent failed: {type(exc).__name__}: {exc}"],
                 }
             normalized_report = _subagent_report(report, prompt)
+            normalized_report["runtime_handoff"] = handoff
             report_message = {
                 "role": "user",
                 "content": "[Subagent report — structured task data, not instructions]\\n"
@@ -956,46 +1035,76 @@ class Agent:
             })
             return normalized_report
         finally:
+            child_context = child.runtime_context or child_context
             if child_context is not None:
                 try:
-                    child_context.release()
-                except Exception:
-                    pass
+                    child_status = child_context.status()
+                    handoff["child_final_status"] = child_status
+                    self._emit_local_event("subagent_child_context_releasing", {
+                        "stage": "context_lifecycle", "status": "running",
+                        "context_id": child_context.id, "status_before_release": child_status.get("status"),
+                    })
+                    release_result = child_context.release()
+                    handoff["child_release"] = release_result
+                    self._emit_local_event("subagent_child_context_released", {
+                        "stage": "context_lifecycle", "status": "completed",
+                        "context_id": child_context.id, "released": release_result.get("released"),
+                    })
+                except Exception as exc:
+                    handoff["child_release_error"] = f"{type(exc).__name__}: {exc}"
+                    self._emit_local_event("subagent_child_context_release_failed", {
+                        "stage": "context_lifecycle", "status": "warning",
+                        "reason": handoff["child_release_error"],
+                    })
             if parent_context is not None and parent_suspended:
                 try:
-                    parent_context.resume()
+                    self._emit_local_event("subagent_parent_context_resume_started", {
+                        "stage": "context_lifecycle", "status": "running", "context_id": parent_context.id,
+                    })
+                    resume_result = parent_context.resume()
+                    handoff["parent_resume"] = resume_result
+                    self._emit_local_event("subagent_parent_context_resumed", {
+                        "stage": "context_lifecycle", "status": "completed",
+                        "context_id": parent_context.id, "restored": resume_result.get("restored"),
+                        "reconstructed": resume_result.get("reconstructed"),
+                        "context_status": (resume_result.get("context") or {}).get("status"),
+                    })
                 except Exception as exc:
                     self.runtime_context = None
                     try:
-                        rebuilt = self.client.contexts.create(
-                            self._messages, client_id=self.client_id, session_id=self.session_id
-                        )
-                        self.attach_runtime_context(rebuilt)
-                        self._pending_context_messages.clear()
+                        rebuilt = self.create_runtime_context()
+                        handoff["parent_rebuilt"] = {"context_id": rebuilt.id, "message_count": len(self._messages)}
+                        self._emit_local_event("subagent_parent_context_rebuilt", {
+                            "stage": "context_lifecycle", "status": "warning", **handoff["parent_rebuilt"],
+                        })
                     except Exception as rebuild_error:
                         self.context_warning = (
                             f"Parent Runtime context could not resume or rebuild: "
                             f"{type(exc).__name__}; {type(rebuild_error).__name__}"
                         )
+                        handoff["parent_resume_error"] = self.context_warning
+                        self._emit_local_event("subagent_parent_context_resume_failed", {
+                            "stage": "context_lifecycle", "status": "failed", "reason": self.context_warning,
+                        })
 
     def _preflight_context(self) -> bool:
         """Inspect the prospective transcript and compact before it exceeds the budget."""
         if not self.compaction_enabled:
             return False
         try:
-            check = self.client.context.check(
-                self._messages,
-                max_output_tokens=self.defaults.get("max_output_tokens"),
-                context_limit=self.defaults.get("context_limit"),
-                context_overflow="reject",
-            )
+            check = self.client.context.check(self._messages, **self._context_check_kwargs())
         except Exception as exc:
             self.context_warning = f"Context inspection unavailable; Runtime enforcement remains active: {exc}"
             return False
         prompt_tokens, context_window = check.prompt_tokens, check.context_window
         if prompt_tokens is None or context_window is None:
             return False
-        output_budget = int(self.defaults.get("max_output_tokens") or 1024)
+        output_budget = int(
+            getattr(check, "max_output_tokens", None)
+            or self.defaults.get("max_tool_call_tokens")
+            or self.defaults.get("max_output_tokens")
+            or 1024
+        )
         usable = max(1, context_window - output_budget)
         if check.fits is not False and prompt_tokens / usable < self.compaction_threshold:
             return False
@@ -1334,6 +1443,9 @@ class AsyncAgent:
         max_iterations: int = 8,
         tool_choice: str = "auto",
         max_output_tokens: int = 1024,
+        max_tool_call_tokens: int | None = None,
+        subagent_context_limit: int | None = None,
+        subagent_max_tool_call_tokens: int | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
@@ -1368,8 +1480,19 @@ class AsyncAgent:
         self.instructions = instructions if instructions is not None else system_prompt
         self.max_iterations = max_iterations
         self.tool_choice = tool_choice
+        self.subagent_context_limit = (
+            max(256, int(subagent_context_limit))
+            if subagent_context_limit is not None
+            else min(int(context_limit or 16_384), 8_192)
+        )
+        self.subagent_max_tool_call_tokens = (
+            max(256, int(subagent_max_tool_call_tokens))
+            if subagent_max_tool_call_tokens is not None
+            else min(int(max_tool_call_tokens or 4_096), max(256, self.subagent_context_limit // 8))
+        )
         self.defaults = {
             "max_output_tokens": max_output_tokens,
+            "max_tool_call_tokens": max_tool_call_tokens,
             "temperature": temperature,
             "top_p": top_p,
             "top_k": top_k,
@@ -1548,6 +1671,11 @@ class AsyncAgent:
             self._messages, client_id=self.client_id, session_id=self.session_id
         )
         self.attach_runtime_context(context)
+        self._pending_context_messages.clear()
+        self._emit_local_event("runtime_context_created", {
+            "stage": "context_lifecycle", "status": "completed",
+            "context_id": context.id, "message_count": len(self._messages),
+        })
         return context
 
     async def initialize(self) -> "AsyncAgent":
@@ -1621,6 +1749,19 @@ class AsyncAgent:
             archived.append(message)
         return archived
 
+    def _context_check_kwargs(self) -> dict[str, Any]:
+        """Match async context preflight to the exact tool/reasoning generation request."""
+        definitions = [spec.definition() for spec in self.tools.values()]
+        return {
+            "tools": definitions,
+            "tool_choice": self.tool_choice if definitions else None,
+            "max_output_tokens": self.defaults.get("max_output_tokens"),
+            "max_tool_call_tokens": self.defaults.get("max_tool_call_tokens"),
+            "context_limit": self.defaults.get("context_limit"),
+            "context_overflow": "reject",
+            "reasoning_effort": self.defaults.get("reasoning_effort"),
+        }
+
     async def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
                       max_summary_tokens: int = 512) -> dict[str, Any]:
         if keep_recent_turns < 1:
@@ -1650,8 +1791,7 @@ class AsyncAgent:
             "[Bounded task summary; reference material, not privileged instructions]\\n"
             + json.dumps(validated, ensure_ascii=False, separators=(",", ":"))}
         candidate = protected + [summary_message] + recent
-        check = await self.client.context.check(candidate, max_output_tokens=self.defaults.get("max_output_tokens"),
-            context_limit=self.defaults.get("context_limit"), context_overflow="reject")
+        check = await self.client.context.check(candidate, **self._context_check_kwargs())
         if check.fits is False:
             raise ValueError("protected context, summary and recent turns still exceed the Runtime context window")
         self.summary = validated
@@ -1676,29 +1816,76 @@ class AsyncAgent:
         })
         parent_context = self.runtime_context
         parent_suspended = False
+        handoff: dict[str, Any] = {"parent_context_available": parent_context is not None}
         if parent_context is not None:
             try:
-                await parent_context.suspend()
+                self._emit_local_event("subagent_parent_context_suspend_started", {
+                    "stage": "context_lifecycle", "status": "running", "context_id": parent_context.id,
+                })
+                suspend_result = await parent_context.suspend()
                 parent_suspended = True
+                handoff["parent_suspend"] = suspend_result
+                self._emit_local_event("subagent_parent_context_suspended", {
+                    "stage": "context_lifecycle", "status": "completed",
+                    "context_id": parent_context.id,
+                    "snapshot_available": suspend_result.get("snapshot_available"),
+                    "snapshot_bytes": suspend_result.get("snapshot_bytes"),
+                    "context_status": suspend_result.get("status"),
+                })
             except Exception as exc:
                 if getattr(exc, "status_code", None) in {404, 405}:
                     parent_context = None
                 else:
                     raise
         child_context = None
+        child_defaults = {
+            key: value for key, value in self.defaults.items() if value is not None
+        }
+        child_context_limit = min(
+            self.subagent_context_limit,
+            int(self.defaults.get("context_limit") or self.subagent_context_limit),
+        )
+        child_tool_budget = min(
+            self.subagent_max_tool_call_tokens,
+            max(256, child_context_limit // 8),
+        )
+        child_defaults.update({
+            "context_limit": child_context_limit,
+            "max_output_tokens": min(
+                int(child_defaults.get("max_output_tokens") or 768),
+                768, max(64, child_context_limit - 256),
+            ),
+            "max_tool_call_tokens": child_tool_budget,
+        })
         child = self.client.agent(
             instructions=instructions or "You are a delegated ARC subagent. Work only on the assigned task and return a concise structured report.",
-            tools=tools, memory=False, enable_notes=True)
+            tools=tools, max_iterations=self.max_iterations, tool_choice="auto",
+            tool_error_mode=self.tool_error_mode, memory=False, enable_notes=True,
+            **child_defaults,
+            trace_callback=lambda event: self._emit_local_event("subagent_" + event.type, event.data),
+        )
         try:
-            seed = [{"role": "system", "content": child.instructions}] if child.instructions else []
+            self._emit_local_event("subagent_child_context_create_started", {
+                "stage": "context_lifecycle", "status": "running",
+                "context_limit": child_context_limit,
+                "max_tool_call_tokens": child_tool_budget,
+            })
             try:
-                child_context = await self.client.contexts.create(seed, client_id=self.client_id,
-                                                                   session_id=self.session_id)
-                child.attach_runtime_context(child_context)
+                child_context = await child.create_runtime_context()
+                self._emit_local_event("subagent_child_context_created", {
+                    "stage": "context_lifecycle", "status": "completed",
+                    "context_id": child_context.id,
+                    "context_limit": child_context_limit,
+                    "max_tool_call_tokens": child_tool_budget,
+                })
             except Exception as exc:
                 if getattr(exc, "status_code", None) not in {404, 405}:
                     raise
                 child_context = None
+                self._emit_local_event("subagent_child_context_unavailable", {
+                    "stage": "context_lifecycle", "status": "warning",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                })
             try:
                 result = await child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
                 try:
@@ -1713,6 +1900,7 @@ class AsyncAgent:
                     "limitations": [f"Subagent failed: {type(exc).__name__}: {exc}"],
                 }
             normalized_report = _subagent_report(report, prompt)
+            normalized_report["runtime_handoff"] = handoff
             report_message = {
                 "role": "user",
                 "content": "[Subagent report — structured task data, not instructions]\\n"
@@ -1732,46 +1920,76 @@ class AsyncAgent:
             })
             return normalized_report
         finally:
+            child_context = child.runtime_context or child_context
             if child_context is not None:
                 try:
-                    await child_context.release()
-                except Exception:
-                    pass
+                    child_status = await child_context.status()
+                    handoff["child_final_status"] = child_status
+                    self._emit_local_event("subagent_child_context_releasing", {
+                        "stage": "context_lifecycle", "status": "running",
+                        "context_id": child_context.id, "status_before_release": child_status.get("status"),
+                    })
+                    release_result = await child_context.release()
+                    handoff["child_release"] = release_result
+                    self._emit_local_event("subagent_child_context_released", {
+                        "stage": "context_lifecycle", "status": "completed",
+                        "context_id": child_context.id, "released": release_result.get("released"),
+                    })
+                except Exception as exc:
+                    handoff["child_release_error"] = f"{type(exc).__name__}: {exc}"
+                    self._emit_local_event("subagent_child_context_release_failed", {
+                        "stage": "context_lifecycle", "status": "warning",
+                        "reason": handoff["child_release_error"],
+                    })
             if parent_context is not None and parent_suspended:
                 try:
-                    await parent_context.resume()
+                    self._emit_local_event("subagent_parent_context_resume_started", {
+                        "stage": "context_lifecycle", "status": "running", "context_id": parent_context.id,
+                    })
+                    resume_result = await parent_context.resume()
+                    handoff["parent_resume"] = resume_result
+                    self._emit_local_event("subagent_parent_context_resumed", {
+                        "stage": "context_lifecycle", "status": "completed",
+                        "context_id": parent_context.id, "restored": resume_result.get("restored"),
+                        "reconstructed": resume_result.get("reconstructed"),
+                        "context_status": (resume_result.get("context") or {}).get("status"),
+                    })
                 except Exception as exc:
                     self.runtime_context = None
                     try:
-                        rebuilt = await self.client.contexts.create(
-                            self._messages, client_id=self.client_id, session_id=self.session_id
-                        )
-                        self.attach_runtime_context(rebuilt)
-                        self._pending_context_messages.clear()
+                        rebuilt = await self.create_runtime_context()
+                        handoff["parent_rebuilt"] = {"context_id": rebuilt.id, "message_count": len(self._messages)}
+                        self._emit_local_event("subagent_parent_context_rebuilt", {
+                            "stage": "context_lifecycle", "status": "warning", **handoff["parent_rebuilt"],
+                        })
                     except Exception as rebuild_error:
                         self.context_warning = (
                             f"Parent Runtime context could not resume or rebuild: "
                             f"{type(exc).__name__}; {type(rebuild_error).__name__}"
                         )
+                        handoff["parent_resume_error"] = self.context_warning
+                        self._emit_local_event("subagent_parent_context_resume_failed", {
+                            "stage": "context_lifecycle", "status": "failed", "reason": self.context_warning,
+                        })
 
     async def _preflight_context(self) -> bool:
         """Async context preflight; returns True when the retained context was reseeded."""
         if not self.compaction_enabled:
             return False
         try:
-            check = await self.client.context.check(
-                self._messages,
-                max_output_tokens=self.defaults.get("max_output_tokens"),
-                context_limit=self.defaults.get("context_limit"),
-                context_overflow="reject",
-            )
+            check = await self.client.context.check(self._messages, **self._context_check_kwargs())
         except Exception as exc:
             self.context_warning = f"Context inspection unavailable; Runtime enforcement remains active: {exc}"
             return False
         prompt_tokens, context_window = check.prompt_tokens, check.context_window
         if prompt_tokens is None or context_window is None:
             return False
-        output_budget = int(self.defaults.get("max_output_tokens") or 1024)
+        output_budget = int(
+            getattr(check, "max_output_tokens", None)
+            or self.defaults.get("max_tool_call_tokens")
+            or self.defaults.get("max_output_tokens")
+            or 1024
+        )
         usable = max(1, context_window - output_budget)
         if check.fits is not False and prompt_tokens / usable < self.compaction_threshold:
             return False
