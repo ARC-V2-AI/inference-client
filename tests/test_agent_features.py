@@ -207,6 +207,7 @@ def test_agent_state_contains_notes_and_can_be_saved(tmp_path):
         assert state["schema_version"] == 1
         assert state["notes"]["notes"][0]["id"] == note.id
         assert result.text == "hello"
+        agent.flush_events()
         assert any(item.type == "user_message_submitted" for item in events)
         assert any(item.type == "runtime_request_submitted" for item in events)
         saved = agent.save(title="Persisted")
@@ -257,3 +258,109 @@ async def test_async_agent_constructor_and_file_resource_have_sync_parity(tmp_pa
         result = await client.files.read(source)
     assert result.text == payload.decode()
     assert result.request_id
+
+
+def test_agent_run_python_validates_executes_and_returns_structured_audit(tmp_path):
+    from arc_v2_inference_client import PythonAgentRunResult
+
+    @tool
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    program = "result = tools.add(a=2, b=3)\\nresult"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/runtime/tool-code/validate"):
+            body = json.loads(request.content)
+            assert "add" in body["tools"]
+            return httpx.Response(200, json={
+                "valid": True, "source": body["source"],
+                "repairs": [], "diagnostics": [],
+            })
+        body = json.loads(request.content)
+        assert "messages" in body
+        if not any(
+            item.get("role") == "assistant"
+            for item in body["messages"]
+        ):
+            return httpx.Response(200, json={
+                "id": "program-1",
+                "choices": [{"message": {"role": "assistant", "content": f"```python\\n{program}\\n```"},
+                             "finish_reason": "stop"}],
+                "usage": {},
+            })
+        return httpx.Response(200, json={
+            "id": "answer-1",
+            "choices": [{"message": {"role": "assistant", "content": "The result is 5."},
+                         "finish_reason": "stop"}],
+            "usage": {},
+        })
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(instructions="Be concise.", tools=[add])
+        result = agent.run_python("Calculate 2 + 3.", max_output_tokens=128)
+    assert isinstance(result, PythonAgentRunResult)
+    assert result.execution.result == 5
+    assert result.answer.text == "The result is 5."
+    assert result.execution.calls[0].name == "add"
+    assert result.execution.calls[0].success is True
+    assert any(event.get("name") == "add" for event in agent.tool_events)
+
+
+def test_file_api_routes_images_through_runtime_multimodal_chat(tmp_path):
+    payload = b"\\x89PNG\\r\\n\\x1a\\nminimal-png"
+    source = tmp_path / "diagram.png"
+    source.write_bytes(payload)
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/runtime/capabilities"):
+            return httpx.Response(200, json={
+                "capabilities": {
+                    "input_modalities": ["text", "image"],
+                    "native_input_modalities": ["text", "image"],
+                    "fallback_input_modalities": [],
+                },
+                "moonshine_configured": False,
+            })
+        body = json.loads(request.content)
+        parts = body["messages"][0]["content"]
+        assert parts[1]["type"] == "image_url"
+        assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+        return httpx.Response(200, json={
+            "id": "media-1", "model": "vision-model",
+            "choices": [{"message": {"role": "assistant", "content": "A diagram."},
+                         "finish_reason": "stop"}],
+            "usage": {},
+        })
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        result = client.files.read(source)
+    assert result.detected_kind == "image"
+    assert result.text == "A diagram."
+    assert result.metadata["route"] == "chat/completions"
+    chat_request = next(item for item in seen if item.url.path.endswith("/chat/completions"))
+    assert chat_request.headers["X-ARC-Request-ID"] == result.request_id
+    assert source.read_bytes() == payload
+
+
+def test_runtime_event_stream_replays_typed_events(tmp_path):
+    event = {
+        "event_id": "req-1:2", "request_id": "req-1", "sequence": 2,
+        "event_type": "request_completed", "stage": "generation",
+        "status": "completed", "message": "done",
+        "details": {"completion_tokens": 9}, "client_id": "client-1",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/runtime/events")
+        assert request.url.params["request_id"] == "req-1"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=("data: " + json.dumps(event) + "\\n\\n").encode())
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        events = list(client.events.stream("req-1"))
+    assert len(events) == 1
+    assert events[0].type == "request_completed"
+    assert events[0].details["completion_tokens"] == 9
