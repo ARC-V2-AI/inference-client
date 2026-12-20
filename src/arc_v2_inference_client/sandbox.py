@@ -194,19 +194,12 @@ class Sandbox:
                 args.extend(["--symlink", os.readlink(source), source])
             else:
                 args.extend(["--ro-bind", source, source])
-        args.extend(["--dir", "/etc", "--dir", "/etc/alternatives", "--dir", "/etc/ssl", "--dir", "/etc/ssl/certs"])
-        for source in (
-            "/etc/ld.so.cache",
-            "/etc/alternatives",
-            "/etc/ssl/certs",
-            "/etc/passwd",
-            "/etc/group",
-        ):
-            if Path(source).exists():
-                if Path(source).is_dir():
-                    args.extend(["--ro-bind-try", source, source])
-                else:
-                    args.extend(["--ro-bind-try", source, source])
+        # Keep host identity and service configuration files out of the
+        # sandbox. Only public CA certificates are exposed for local tooling;
+        # networking itself remains disabled in this backend.
+        args.extend(["--dir", "/etc", "--dir", "/etc/ssl", "--dir", "/etc/ssl/certs"])
+        if Path("/etc/ssl/certs").is_dir():
+            args.extend(["--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs"])
         return args
 
     def build_command(
