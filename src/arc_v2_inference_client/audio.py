@@ -71,7 +71,7 @@ class AudioResource:
         language: str | None = None,
     ) -> AudioTranscriptionResult:
         """Transcribe a local audio file or byte payload to plain text."""
-        payload, filename = await asyncio.to_thread(_read_audio_source, audio)
+        payload, filename = _read_audio_source(audio)
         request: dict[str, Any] = {
             "audio": base64.b64encode(payload).decode("ascii"),
             "filename": filename,
@@ -168,7 +168,7 @@ class AsyncAudioResource:
         language: str | None = None,
     ) -> AudioTranscriptionResult:
         """Asynchronously transcribe a local audio file or byte payload."""
-        payload, filename = _read_audio_source(audio)
+        payload, filename = await asyncio.to_thread(_read_audio_source, audio)
         request: dict[str, Any] = {
             "audio": base64.b64encode(payload).decode("ascii"),
             "filename": filename,
