@@ -184,6 +184,11 @@ class RuntimeEventResource:
                         continue
                     if line.startswith("data:"):
                         data_lines.append(line[5:].lstrip())
+                if data_lines:
+                    raw = json.loads("\\n".join(data_lines))
+                    event = RuntimeEvent.from_dict(raw)
+                    if event.sequence > last_sequence:
+                        yield event
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError("GET", path, str(exc), url=self.client.base_url) from exc
         except httpx.RequestError as exc:
@@ -224,6 +229,11 @@ class AsyncRuntimeEventResource:
                         continue
                     if line.startswith("data:"):
                         data_lines.append(line[5:].lstrip())
+                if data_lines:
+                    raw = json.loads("\\n".join(data_lines))
+                    event = RuntimeEvent.from_dict(raw)
+                    if event.sequence > last_sequence:
+                        yield event
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError("GET", path, str(exc), url=self.client.base_url) from exc
         except httpx.RequestError as exc:
