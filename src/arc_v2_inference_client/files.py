@@ -53,7 +53,7 @@ def _media_kind(path: Path, data: bytes, mime_type: str) -> str | None:
         return "audio"
     if mime_type.startswith("video/") or suffix in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}:
         return "video"
-    if data.startswith((b"\\x89PNG", b"\\xff\\xd8\\xff", b"GIF87a", b"GIF89a")):
+    if data.startswith((b"\x89PNG", b"\xff\\xd8\xff", b"GIF87a", b"GIF89a")):
         return "image"
     if data.startswith((b"ID3", b"fLaC", b"OggS")) or (len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE"):
         return "audio"
@@ -172,7 +172,7 @@ class FileResource:
             source.suffix.casefold() in binary_suffixes
             or mime_type in binary_mime_types
             or mime_type.startswith(("image/", "audio/", "video/"))
-            or b"\\x00" in data
+            or b"\x00" in data
         )
         try:
             text = data.decode("utf-8-sig") if not is_binary else None
@@ -238,7 +238,7 @@ class AsyncFileResource(FileResource):
             source.suffix.casefold() in binary_suffixes
             or mime_type in binary_mime_types
             or mime_type.startswith(("image/", "audio/", "video/"))
-            or b"\\x00" in data
+            or b"\x00" in data
         )
         try:
             decoded = data.decode("utf-8-sig") if not is_binary else None
