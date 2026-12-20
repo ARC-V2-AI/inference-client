@@ -209,16 +209,6 @@ def test_agent_state_contains_notes_and_can_be_saved(tmp_path):
         })
 
     events = []
-    incomplete_event_received = threading.Event()
-    recovery_event_received = threading.Event()
-
-    def on_agent_event(event):
-        events.append(event)
-        if event.type == "tool_call_incomplete":
-            incomplete_event_received.set()
-        elif event.type == "tool_call_recovery_started":
-            recovery_event_received.set()
-
     with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
         agent = Agent(client, instructions="Be useful.", event_callback=events.append)
         note = agent.notes.add("keep the request bounded")
@@ -589,6 +579,15 @@ def test_stream_recovers_from_incomplete_native_tool_call(tmp_path):
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
 
     events = []
+    incomplete_event_received = threading.Event()
+    recovery_event_received = threading.Event()
+
+    def on_agent_event(event):
+        events.append(event)
+        if event.type == "tool_call_incomplete":
+            incomplete_event_received.set()
+        elif event.type == "tool_call_recovery_started":
+            recovery_event_received.set()
     with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
         agent = client.agent(
             instructions="You are ARC.",
