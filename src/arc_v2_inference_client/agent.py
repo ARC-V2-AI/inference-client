@@ -552,6 +552,12 @@ class Agent:
         if self.instructions and (not normalized or normalized[0].get("role") != "system"):
             normalized.insert(0, {"role": "system", "content": self.instructions})
         self._messages = normalized
+        self._memory_initialized = any(
+            message.get("role") == "system"
+            and isinstance(message.get("content"), str)
+            and message["content"].startswith("Trusted ARC identity and core directives:")
+            for message in normalized
+        )
         if isinstance(state.get("notes"), Mapping):
             self.notes = AgentNotes.from_state(dict(state["notes"]))
             if "notes" in self.tools:
@@ -969,12 +975,13 @@ class Agent:
         if saved_context is not None:
             try:
                 saved_context.suspend()
-            except Exception:
-                pass
+                saved_context.release()
+            except Exception as exc:
+                self.context_warning = f"Previous Runtime context could not be released for Python orchestration: {type(exc).__name__}"
             self.runtime_context = None
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
-        self._preflight_context()
         self._messages.append(user_message)
+        self._preflight_context()
         registry = {name: spec.parameters for name, spec in self.tools.items()}
         protocol = (
             "You are writing a deterministic ARC Python tool program. Return exactly one "
@@ -1302,6 +1309,12 @@ class AsyncAgent:
         if self.instructions and (not normalized or normalized[0].get("role") != "system"):
             normalized.insert(0, {"role": "system", "content": self.instructions})
         self._messages = normalized
+        self._memory_initialized = any(
+            message.get("role") == "system"
+            and isinstance(message.get("content"), str)
+            and message["content"].startswith("Trusted ARC identity and core directives:")
+            for message in normalized
+        )
         if isinstance(state.get("notes"), Mapping):
             self.notes = AgentNotes.from_state(dict(state["notes"]))
             if "notes" in self.tools:
@@ -1737,12 +1750,13 @@ class AsyncAgent:
         if saved_context is not None:
             try:
                 await saved_context.suspend()
-            except Exception:
-                pass
+                await saved_context.release()
+            except Exception as exc:
+                self.context_warning = f"Previous Runtime context could not be released for Python orchestration: {type(exc).__name__}"
             self.runtime_context = None
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
-        await self._preflight_context()
         self._messages.append(user_message)
+        await self._preflight_context()
         registry = {name: spec.parameters for name, spec in self.tools.items()}
         protocol = (
             "You are writing a deterministic ARC Python tool program. Return exactly one "
