@@ -194,7 +194,7 @@ class Sandbox:
                 args.extend(["--symlink", os.readlink(source), source])
             else:
                 args.extend(["--ro-bind", source, source])
-        args.extend(["--dir", "/etc"])
+        args.extend(["--dir", "/etc", "--dir", "/etc/alternatives", "--dir", "/etc/ssl", "--dir", "/etc/ssl/certs"])
         for source in (
             "/etc/ld.so.cache",
             "/etc/alternatives",
@@ -221,7 +221,7 @@ class Sandbox:
         if isinstance(command, str):
             if not command.strip():
                 raise SandboxConfigurationError("command must not be empty")
-            argv = ["/bin/sh", "-lc", command]
+            argv = ["/bin/sh", "-c", command]
         else:
             argv = [str(value) for value in command]
             if not argv:
