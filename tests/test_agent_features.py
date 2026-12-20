@@ -470,14 +470,76 @@ def test_restored_agent_does_not_duplicate_memory_identity(tmp_path):
         restored.restore_state(state)
         restored.initialize()
 
-    identity_messages = [
-        item for item in restored.messages
-        if item.get("role") == "system"
-        and isinstance(item.get("content"), str)
-        and item["content"].startswith("Trusted ARC identity and core directives:")
+    system_messages = [
+        item for item in restored.messages if item.get("role") == "system"
     ]
     assert identity_calls == 1
-    assert len(identity_messages) == 1
+    assert len(system_messages) == 1
+    system_content = system_messages[0]["content"]
+    assert "You are ARC." in system_content
+    assert "Trusted ARC identity and core directives:" in system_content
+    assert "ARC assistant" in system_content
+    assert "Protect core rules" in system_content
+
+
+def test_restore_state_coalesces_legacy_system_messages(tmp_path):
+    with InferenceClient(config=_config(tmp_path)) as client:
+        agent = client.agent(instructions="You are ARC.", memory=False)
+        agent.restore_state({
+            "schema_version": 1,
+            "messages": [
+                {"role": "system", "content": "You are ARC."},
+                {"role": "user", "content": "Earlier request"},
+                {"role": "system", "content": "Trusted legacy context"},
+                {"role": "assistant", "content": "Earlier response"},
+            ],
+        })
+
+    messages = agent.messages
+    assert [message["role"] for message in messages] == [
+        "system", "user", "assistant"
+    ]
+    assert "You are ARC." in messages[0]["content"]
+    assert "Trusted legacy context" in messages[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_async_agent_memory_context_uses_one_leading_system_message(tmp_path):
+    def runtime_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "chat-async",
+            "choices": [{
+                "message": {"role": "assistant", "content": "ready"},
+                "finish_reason": "stop",
+            }],
+            "usage": {},
+        })
+
+    def memory_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v1/memory/identity"):
+            return httpx.Response(200, json={
+                "identity": "ARC async assistant",
+                "directives": "Keep instructions together",
+            })
+        return httpx.Response(200, json={"results": [], "count": 0})
+
+    async with AsyncInferenceClient(
+        config=_config(tmp_path),
+        transport=httpx.MockTransport(runtime_handler),
+        memory_transport=httpx.MockTransport(memory_handler),
+    ) as client:
+        agent = client.agent(instructions="You are async ARC.", memory=True)
+        await agent.initialize()
+        system_messages = [
+            item for item in agent.messages if item.get("role") == "system"
+        ]
+
+    assert len(system_messages) == 1
+    content = system_messages[0]["content"]
+    assert "You are async ARC." in content
+    assert "Trusted ARC identity and core directives:" in content
+    assert "ARC async assistant" in content
+    assert "Keep instructions together" in content
 
 
 def test_runtime_event_stream_flushes_final_event_without_blank_terminator(tmp_path):
