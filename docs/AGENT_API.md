@@ -30,6 +30,22 @@ with InferenceClient() as client:
 The existing function-tool loop remains the default. Tool-call fragments from a
 stream are not executed until a complete tool-call finish state has arrived.
 
+### Explicit initialization and resume
+
+Memory identity/directives are loaded lazily on the first turn. Applications
+that restore a session at startup can explicitly initialize trusted identity
+before showing the Agent as ready:
+
+```python
+agent = client.agent(instructions="You are ARC.", memory=True)
+agent.initialize()
+agent.open_session("session-id")
+```
+
+For async applications use `await agent.initialize()` and
+`await agent.open_session(...)`. The SDK checks restored system state to avoid
+injecting the same identity block twice.
+
 ## Notes
 
 Notes are task-scoped scratchpad records in Agent state. They are not written to
