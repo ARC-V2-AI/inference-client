@@ -267,7 +267,7 @@ def test_agent_run_python_validates_executes_and_returns_structured_audit(tmp_pa
     def add(a: int, b: int) -> int:
         return a + b
 
-    program = "result = tools.add(a=2, b=3)\\nresult"
+    program = "result = tools.add(a=2, b=3)\nresult"
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/runtime/tool-code/validate"):
@@ -285,7 +285,7 @@ def test_agent_run_python_validates_executes_and_returns_structured_audit(tmp_pa
         ):
             return httpx.Response(200, json={
                 "id": "program-1",
-                "choices": [{"message": {"role": "assistant", "content": f"```python\\n{program}\\n```"},
+                "choices": [{"message": {"role": "assistant", "content": f"```python\n{program}\n```"},
                              "finish_reason": "stop"}],
                 "usage": {},
             })
@@ -308,7 +308,7 @@ def test_agent_run_python_validates_executes_and_returns_structured_audit(tmp_pa
 
 
 def test_file_api_routes_images_through_runtime_multimodal_chat(tmp_path):
-    payload = b"\\x89PNG\\r\\n\\x1a\\nminimal-png"
+    payload = b"\\x89PNG\\r\n\\x1a\nminimal-png"
     source = tmp_path / "diagram.png"
     source.write_bytes(payload)
     seen = []
@@ -357,7 +357,7 @@ def test_runtime_event_stream_replays_typed_events(tmp_path):
         assert request.url.path.endswith("/runtime/events")
         assert request.url.params["request_id"] == "req-1"
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
-                              content=("data: " + json.dumps(event) + "\\n\\n").encode())
+                              content=("data: " + json.dumps(event) + "\n\n").encode())
 
     with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
         events = list(client.events.stream("req-1"))
