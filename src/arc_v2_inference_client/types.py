@@ -111,6 +111,17 @@ class AudioResult:
 
 
 @dataclass(frozen=True, slots=True)
+class AudioTranscriptionResult:
+    """Plain transcription text returned by the local Runtime STT provider."""
+
+    text: str
+    language: str
+    provider: str = "moonshine"
+    sample_rate: int = 16_000
+    duration_s: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class ChatResponse:
     """Typed convenience view over a runtime/OpenAI-compatible response."""
 
