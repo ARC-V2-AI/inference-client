@@ -547,7 +547,8 @@ def test_stream_recovers_from_incomplete_native_tool_call(tmp_path):
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal request_count
-        request_count += 1
+        if request.url.path.endswith("/chat/completions"):
+            request_count += 1
         if request_count == 1:
             chunks = [
                 {"choices": [{"index": 0, "delta": {"role": "assistant"}}]},
@@ -631,7 +632,7 @@ def test_incomplete_native_tool_call_is_not_returned_as_success(tmp_path):
     assert result.text == "Recovered."
     assert any(
         message.get("role") == "user"
-        and "incomplete tool call" in str(message.get("content", "")).lower()
+        and "incomplete native tool call" in str(message.get("content", "")).lower()
         for message in agent.messages
     )
 
