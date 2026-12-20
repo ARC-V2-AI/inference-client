@@ -16,6 +16,9 @@ from ._shared import (
 from .config import ClientConfig
 from .errors import InferenceConnectionError, InferenceTimeoutError
 from .memory import AsyncMemoryClient, MemoryClient
+from .files import AsyncFileResource, FileResource
+from .sessions import AsyncSessionStore, SessionStore
+from .runtime_resources import (AsyncRuntimeContextResource, AsyncRuntimeEventResource, RuntimeContextResource, RuntimeEventResource)
 from .types import (
     ChatContext,
     ChatResponse,
@@ -95,23 +98,31 @@ class InferenceClient:
             headers=memory_headers,
             transport=memory_transport,
         )
+        self.files = FileResource(self)
+        self.content = self.files
+        self.sessions = SessionStore()
+        self.contexts = RuntimeContextResource(self)
+        self.events = RuntimeEventResource(self)
 
-    def request(self, method: str, path: str, *, json_body: Any = None, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def request(self, method: str, path: str, *, json_body: Any = None, params: Mapping[str, Any] | None = None, headers: Mapping[str, str] | None = None) -> dict[str, Any]:
         try:
-            response = self._http.request(method, path.lstrip("/"), json=json_body, params=params)
+            response = self._http.request(method, path.lstrip("/"), json=json_body, params=params, headers=headers)
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(method, path, str(exc), url=self.base_url) from exc
         except httpx.RequestError as exc:
             raise InferenceConnectionError(method, path, str(exc), url=self.base_url) from exc
         return response_json(response, method.upper(), path)
 
-    def _stream(self, path: str, payload: dict[str, Any]) -> Iterator[StreamEvent]:
+    def _stream(self, path: str, payload: dict[str, Any], *, headers: Mapping[str, str] | None = None) -> Iterator[StreamEvent]:
+        stream_headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+        if headers:
+            stream_headers.update(headers)
         try:
             with self._http.stream(
                 "POST",
                 path.lstrip("/"),
                 json=payload,
-                headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"},
+                headers=stream_headers,
             ) as response:
                 if not response.is_success:
                     response.read()
@@ -156,6 +167,12 @@ class InferenceClient:
     def agent(self, **kwargs: Any):
         from .agent import Agent
         return Agent(self, **kwargs)
+
+    def python_tool_executor(self, tools: Iterable[Any], **limits: Any):
+        from .python_tools import PythonToolExecutor
+        from .tools import ensure_tool
+        registry = {spec.name: spec for spec in (ensure_tool(item) for item in tools)}
+        return PythonToolExecutor(self, registry, **limits)
 
     def close(self) -> None:
         self.memory.close()
@@ -231,23 +248,31 @@ class AsyncInferenceClient:
             headers=memory_headers,
             transport=memory_transport,
         )
+        self.files = AsyncFileResource(self)
+        self.content = self.files
+        self.sessions = AsyncSessionStore()
+        self.contexts = AsyncRuntimeContextResource(self)
+        self.events = AsyncRuntimeEventResource(self)
 
-    async def request(self, method: str, path: str, *, json_body: Any = None, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    async def request(self, method: str, path: str, *, json_body: Any = None, params: Mapping[str, Any] | None = None, headers: Mapping[str, str] | None = None) -> dict[str, Any]:
         try:
-            response = await self._http.request(method, path.lstrip("/"), json=json_body, params=params)
+            response = await self._http.request(method, path.lstrip("/"), json=json_body, params=params, headers=headers)
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(method, path, str(exc), url=self.base_url) from exc
         except httpx.RequestError as exc:
             raise InferenceConnectionError(method, path, str(exc), url=self.base_url) from exc
         return response_json(response, method.upper(), path)
 
-    async def _stream(self, path: str, payload: dict[str, Any]) -> AsyncIterator[StreamEvent]:
+    async def _stream(self, path: str, payload: dict[str, Any], *, headers: Mapping[str, str] | None = None) -> AsyncIterator[StreamEvent]:
+        stream_headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache"}
+        if headers:
+            stream_headers.update(headers)
         try:
             async with self._http.stream(
                 "POST",
                 path.lstrip("/"),
                 json=payload,
-                headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"},
+                headers=stream_headers,
             ) as response:
                 if not response.is_success:
                     await response.aread()
@@ -293,6 +318,12 @@ class AsyncInferenceClient:
         from .agent import AsyncAgent
         return AsyncAgent(self, **kwargs)
 
+    def python_tool_executor(self, tools: Iterable[Any], **limits: Any):
+        from .python_tools import PythonToolExecutor
+        from .tools import ensure_tool
+        registry = {spec.name: spec for spec in (ensure_tool(item) for item in tools)}
+        return PythonToolExecutor(self, registry, **limits)
+
     async def aclose(self) -> None:
         await self.memory.aclose()
         await self._http.aclose()
@@ -310,10 +341,21 @@ class _ChatResource:
         self.completions = self
 
     def create(self, messages: Iterable[Any], **kwargs: Any):
+        headers: dict[str, str] = {}
+        for argument, header in (
+            ("_arc_request_id", "X-ARC-Request-ID"),
+            ("_arc_client_id", "X-ARC-Client-ID"),
+            ("_arc_session_id", "X-ARC-Session-ID"),
+            ("_arc_context_id", "X-ARC-Context-ID"),
+            ("_arc_parent_request_id", "X-ARC-Parent-Request-ID"),
+        ):
+            value = kwargs.pop(argument, None)
+            if value:
+                headers[header] = str(value)
         payload = chat_payload(list(messages), **kwargs)
         if payload["stream"]:
-            return self.client._stream("chat/completions", payload)
-        return ChatResponse(self.client.request("POST", "chat/completions", json_body=payload))
+            return self.client._stream("chat/completions", payload, headers=headers)
+        return ChatResponse(self.client.request("POST", "chat/completions", json_body=payload, headers=headers))
 
     def context(self, messages: Iterable[Any], **kwargs: Any) -> ChatContext:
         payload = chat_payload(list(messages), stream=kwargs.pop("stream", False), **kwargs)
@@ -326,10 +368,21 @@ class _AsyncChatResource:
         self.completions = self
 
     async def create(self, messages: Iterable[Any], **kwargs: Any):
+        headers: dict[str, str] = {}
+        for argument, header in (
+            ("_arc_request_id", "X-ARC-Request-ID"),
+            ("_arc_client_id", "X-ARC-Client-ID"),
+            ("_arc_session_id", "X-ARC-Session-ID"),
+            ("_arc_context_id", "X-ARC-Context-ID"),
+            ("_arc_parent_request_id", "X-ARC-Parent-Request-ID"),
+        ):
+            value = kwargs.pop(argument, None)
+            if value:
+                headers[header] = str(value)
         payload = chat_payload(list(messages), **kwargs)
         if payload["stream"]:
-            return self.client._stream("chat/completions", payload)
-        return ChatResponse(await self.client.request("POST", "chat/completions", json_body=payload))
+            return self.client._stream("chat/completions", payload, headers=headers)
+        return ChatResponse(await self.client.request("POST", "chat/completions", json_body=payload, headers=headers))
 
     async def context(self, messages: Iterable[Any], **kwargs: Any) -> ChatContext:
         payload = chat_payload(list(messages), stream=kwargs.pop("stream", False), **kwargs)
