@@ -323,10 +323,12 @@ class _Interpreter:
                 )
             self.calls.append(ToolCallAudit(name, arguments, result, True,
                 (time.perf_counter()-started)*1000))
+            if len(result) > 1_000_000:
+                raise ToolExecutionError("serialized tool result exceeds 1 MiB")
             try:
-                return json.loads(result)
+                return self._check_value(json.loads(result))
             except (ValueError, TypeError):
-                return result
+                return self._check_value(result)
         except Exception as exc:
             self.calls.append(ToolCallAudit(name, arguments, None, False,
                 (time.perf_counter()-started)*1000, str(exc)))
@@ -442,6 +444,12 @@ class PythonToolExecutor:
 
     def execute(self, program: PythonToolProgram | str, *, cancellation: Any = None) -> PythonToolExecution:
         source = program.source if isinstance(program, PythonToolProgram) else str(program)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise ToolExecutionError("execute() cannot run inside an event loop; use aexecute()")
         validation = self.validate(source)
         self.last_validation = validation
         self.last_calls = ()
@@ -470,12 +478,6 @@ class PythonToolExecutor:
                     raise ToolExecutionError("Python tool program timed out")
                 result = task.result()
             return result, tuple(interpreter.calls)
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            raise ToolExecutionError("execute() cannot run inside an event loop; use aexecute()")
         try:
             result, calls = asyncio.run(run())
         except Exception:
