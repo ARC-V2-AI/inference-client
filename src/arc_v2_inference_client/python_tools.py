@@ -95,6 +95,14 @@ _SAFE_MODULES = {
     )},
     "datetime": {"date": date, "timedelta": timedelta, "timezone": timezone},
 }
+class _BreakLoop(Exception):
+    pass
+
+
+class _ContinueLoop(Exception):
+    pass
+
+
 _ALLOWED_METHODS = {
     "get","keys","values","items","lower","upper","strip","lstrip","rstrip",
     "split","rsplit","join","replace","startswith","endswith","count","index",
@@ -189,9 +197,13 @@ class _Interpreter:
                 await self._expr(node.step) if node.step else None,
             )
         if isinstance(node, ast.Attribute):
+            value = await self._expr(node.value)
+            if isinstance(value, dict) and any(value is module for module in _SAFE_MODULES.values()):
+                if node.attr in value:
+                    return value[node.attr]
+                raise ToolExecutionError(f"module attribute is not allowlisted: {node.attr}")
             if node.attr.startswith("_") or node.attr not in _ALLOWED_METHODS:
                 raise ToolExecutionError(f"attribute access is not allowed: {node.attr}")
-            value = await self._expr(node.value)
             if isinstance(value, dict) and node.attr in {"get","keys","values","items"}:
                 return getattr(value, node.attr)
             if isinstance(value, (str,list,tuple,set,dict)) and hasattr(value,node.attr):
@@ -286,11 +298,20 @@ class _Interpreter:
                 raise ToolExecutionError("for-loop target must be a simple variable")
             for value in values:
                 self.env[node.target.id] = value
-                for item in node.body:
-                    await self._stmt(item)
+                try:
+                    for item in node.body:
+                        await self._stmt(item)
+                except _ContinueLoop:
+                    continue
+                except _BreakLoop:
+                    break
             return None
         if isinstance(node, (ast.Pass,)):
             return None
+        if isinstance(node, ast.Break):
+            raise _BreakLoop()
+        if isinstance(node, ast.Continue):
+            raise _ContinueLoop()
         raise ToolExecutionError(f"unsupported statement: {type(node).__name__}")
 
     async def run(self, source: str) -> Any:
