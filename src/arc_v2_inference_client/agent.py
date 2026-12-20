@@ -1667,18 +1667,11 @@ class Agent:
                 "reason": fallback_reason[:1_000],
                 "executed": False,
             })
-            self._messages.append({
-                "role": "user",
-                "content": (
-                    "[Programmatic mode fallback] The generated Python program was invalid "
-                    "or the model returned ordinary prose. It was not executed and no tools "
-                    "were called. Continue the original user request using normal registered "
-                    "native tools if actions are needed; otherwise answer conversationally."
-                ),
-            })
             answer = self.run(
-                "Continue the original request using native registered tools if needed. "
-                "If no tools are needed, answer normally.",
+                "[Programmatic mode fallback] The previous generated Python program was "
+                "invalid or the model returned ordinary prose. It was not executed and no "
+                "tools were called. Continue the original user request using normal "
+                "registered native tools if actions are needed; otherwise answer normally.",
                 trace=trace, **kwargs,
             )
             if saved_context is not None:
@@ -2791,18 +2784,11 @@ class AsyncAgent:
                 "reason": fallback_reason[:1_000],
                 "executed": False,
             })
-            self._messages.append({
-                "role": "user",
-                "content": (
-                    "[Programmatic mode fallback] The generated Python program was invalid "
-                    "or the model returned ordinary prose. It was not executed and no tools "
-                    "were called. Continue the original user request using normal registered "
-                    "native tools if actions are needed; otherwise answer conversationally."
-                ),
-            })
             answer = await self.run(
-                "Continue the original request using native registered tools if needed. "
-                "If no tools are needed, answer normally.",
+                "[Programmatic mode fallback] The previous generated Python program was "
+                "invalid or the model returned ordinary prose. It was not executed and no "
+                "tools were called. Continue the original user request using normal "
+                "registered native tools if actions are needed; otherwise answer normally.",
                 trace=trace, **kwargs,
             )
             if saved_context is not None:
