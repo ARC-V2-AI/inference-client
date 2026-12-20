@@ -185,7 +185,7 @@ class RuntimeEventResource:
                     if line.startswith("data:"):
                         data_lines.append(line[5:].lstrip())
                 if data_lines:
-                    raw = json.loads("\\n".join(data_lines))
+                    raw = json.loads("\n".join(data_lines))
                     event = RuntimeEvent.from_dict(raw)
                     if event.sequence > last_sequence:
                         yield event
@@ -230,7 +230,7 @@ class AsyncRuntimeEventResource:
                     if line.startswith("data:"):
                         data_lines.append(line[5:].lstrip())
                 if data_lines:
-                    raw = json.loads("\\n".join(data_lines))
+                    raw = json.loads("\n".join(data_lines))
                     event = RuntimeEvent.from_dict(raw)
                     if event.sequence > last_sequence:
                         yield event
