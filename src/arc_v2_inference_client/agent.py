@@ -551,7 +551,6 @@ class Agent:
         tool_definitions = [spec.definition() for spec in self.tools.values()]
         trace_events = _TraceEvents(trace, self.event_callback)
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
-        trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
 
