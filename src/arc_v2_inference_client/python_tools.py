@@ -81,8 +81,19 @@ _COMPARE = {
     ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
     ast.Is: operator.is_, ast.IsNot: operator.is_not,
 }
+def _bounded_range(*args: int) -> range:
+    value = range(*args)
+    try:
+        count = len(value)
+    except OverflowError as exc:
+        raise ToolExecutionError("range exceeds the execution limit") from exc
+    if count > 10000:
+        raise ToolExecutionError("range exceeds 10000 iterations")
+    return value
+
+
 _SAFE_BUILTINS = {
-    "len": len, "range": range, "enumerate": enumerate, "min": min,
+    "len": len, "range": _bounded_range, "enumerate": enumerate, "min": min,
     "max": max, "sum": sum, "sorted": sorted, "reversed": reversed,
     "abs": abs, "round": round, "str": str, "int": int, "float": float,
     "bool": bool, "list": list, "tuple": tuple, "dict": dict, "set": set,
@@ -92,12 +103,9 @@ _SAFE_BUILTINS = {
 _SAFE_MODULES = {
     "math": {name: getattr(math, name) for name in (
         "ceil","floor","sqrt","log","log10","exp","sin","cos","tan","fabs",
-        "factorial","isfinite","isnan","isclose"
+        "isfinite","isnan","isclose"
     )},
     "json": {"dumps": json.dumps, "loads": json.loads},
-    "re": {name: getattr(re, name) for name in (
-        "search","match","fullmatch","sub","split","findall","escape"
-    )},
     "statistics": {name: getattr(statistics, name) for name in (
         "mean","median","median_low","median_high","mode","multimode",
         "stdev","pstdev","variance","pvariance","quantiles"
@@ -141,14 +149,39 @@ class _Interpreter:
             raise ToolExecutionError("Python tool program timed out")
 
     @staticmethod
-    def _check_value(value: Any) -> Any:
-        if isinstance(value, (str, bytes, int, float, bool, type(None), list, tuple, dict, set)):
-            if isinstance(value, (list, tuple, set)) and len(value) > 10000:
-                raise ToolExecutionError("tool result collection exceeds 10000 items")
-            if isinstance(value, dict) and len(value) > 10000:
-                raise ToolExecutionError("tool result mapping exceeds 10000 items")
+    def _check_value(value: Any, *, depth: int = 0) -> Any:
+        if depth > 16:
+            raise ToolExecutionError("value nesting exceeds 16 levels")
+        if value is None or isinstance(value, bool):
             return value
-        raise ToolExecutionError(f"unsupported value type from tool: {type(value).__name__}")
+        if isinstance(value, int):
+            if value.bit_length() > 8192:
+                raise ToolExecutionError("integer exceeds the 8192-bit limit")
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ToolExecutionError("non-finite numbers are not supported")
+            return value
+        if isinstance(value, (str, bytes)):
+            if len(value) > 1_000_000:
+                raise ToolExecutionError("string/bytes value exceeds 1 MiB")
+            return value
+        if isinstance(value, (list, tuple, set)):
+            if len(value) > 10000:
+                raise ToolExecutionError("tool result collection exceeds 10000 items")
+            checked = [ _Interpreter._check_value(item, depth=depth + 1) for item in value ]
+            return type(value)(checked)
+        if isinstance(value, dict):
+            if len(value) > 10000:
+                raise ToolExecutionError("tool result mapping exceeds 10000 items")
+            result = {}
+            for key, item in value.items():
+                checked_key = _Interpreter._check_value(key, depth=depth + 1)
+                if not isinstance(checked_key, (str, int, float, bool)):
+                    raise ToolExecutionError("mapping keys must be scalar")
+                result[checked_key] = _Interpreter._check_value(item, depth=depth + 1)
+            return result
+        raise ToolExecutionError(f"unsupported value type: {type(value).__name__}")
 
     async def _expr(self, node: ast.AST) -> Any:
         self._tick()
@@ -169,6 +202,15 @@ class _Interpreter:
             left, right = await self._expr(node.left), await self._expr(node.right)
             if isinstance(node.op, ast.Pow) and isinstance(right, (int, float)) and abs(right) > 1000:
                 raise ToolExecutionError("exponent exceeds execution limit")
+            if isinstance(node.op, ast.Mult):
+                sequence, multiplier = (
+                    (left, right) if isinstance(left, (str, bytes, list, tuple))
+                    else (right, left) if isinstance(right, (str, bytes, list, tuple))
+                    else (None, None)
+                )
+                if sequence is not None and isinstance(multiplier, int):
+                    if len(sequence) * abs(multiplier) > 1_000_000:
+                        raise ToolExecutionError("sequence multiplication exceeds 1 MiB/1M items")
             return _BINOPS[type(node.op)](left, right)
         if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
             return _UNARY[type(node.op)](await self._expr(node.operand))
@@ -227,18 +269,31 @@ class _Interpreter:
                     raise ToolExecutionError(f"tool is not registered: {name}")
                 if node.args or any(item.arg is None for item in node.keywords):
                     raise ToolExecutionError("tool calls require explicit keyword arguments")
-                args = {item.arg: await self._expr(item.value) for item in node.keywords}
+                args = {
+                    item.arg: self._check_value(await self._expr(item.value))
+                    for item in node.keywords
+                }
                 return await self._call_tool(name, args)
             function = await self._expr(node.func)
+            module_binding = (
+                self.env.get(node.func.value.id)
+                if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                else None
+            )
             safe_module_call = (
-                isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id in _SAFE_MODULES
-                and node.func.attr in _SAFE_MODULES[node.func.value.id]
+                isinstance(module_binding, dict)
+                and any(module_binding is module for module in _SAFE_MODULES.values())
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in module_binding
+            )
+            safe_imported_callable = any(
+                function is imported
+                for module in _SAFE_MODULES.values()
+                for imported in module.values()
             )
             safe_method_call = isinstance(node.func, ast.Attribute) and getattr(node.func, "attr", None) in _ALLOWED_METHODS
             if (function not in _SAFE_BUILTINS.values()
-                    and not safe_module_call and not safe_method_call):
+                    and not safe_imported_callable and not safe_module_call and not safe_method_call):
                 raise ToolExecutionError("call target is not allowlisted")
             args = [await self._expr(item) for item in node.args]
             kwargs = {item.arg: await self._expr(item.value) for item in node.keywords if item.arg}
@@ -318,7 +373,11 @@ class _Interpreter:
             values = await self._expr(node.iter)
             if not isinstance(values, (list, tuple, range, set, str)):
                 raise ToolExecutionError("for-loop iterable must be a bounded sequence")
-            if len(values) > self.max_iterations:
+            try:
+                iteration_count = len(values)
+            except OverflowError as exc:
+                raise ToolExecutionError("for-loop iterable exceeds its iteration limit") from exc
+            if iteration_count > min(self.max_iterations, 10000):
                 raise ToolExecutionError("for loop exceeds its iteration limit")
             if not isinstance(node.target, ast.Name):
                 raise ToolExecutionError("for-loop target must be a simple variable")
