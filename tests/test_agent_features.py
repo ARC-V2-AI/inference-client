@@ -599,7 +599,7 @@ def test_compact_uses_deterministic_fallback_when_model_json_is_invalid(tmp_path
     assert "context_compaction_completed" in [event.type for event in events]
     assert agent.summary is not None
     assert agent.summary["summary_source"] == "deterministic_fallback"
-    assert "Make the game playable" in agent.summary["goal"]
+    assert "Fix the Tetris controls" in agent.summary["goal"]
     assert agent.context_warning is not None
 
 
@@ -671,17 +671,17 @@ async def test_async_context_check_kwargs_include_tools_and_token_budget(tmp_pat
     def inspect_file(path: str) -> str:
         return path
 
-    async def run():
-        async with AsyncInferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
-            agent = client.agent(
-                tools=[inspect_file], max_output_tokens=512,
-                max_tool_call_tokens=2048, reasoning_effort="high",
-                compaction_enabled=False,
-            )
-            check = await client.context.check(agent.messages, **agent._context_check_kwargs())
-        return check
-
-    check = asyncio.run(run())
+    async with AsyncInferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(
+            tools=[inspect_file], max_output_tokens=512,
+            max_tool_call_tokens=2048, reasoning_effort="high",
+            compaction_enabled=False,
+        )
+        check = await client.context.check(
+            agent.messages, **agent._context_check_kwargs()
+        )
     assert captured["max_tool_call_tokens"] == 2048
     assert captured["reasoning_effort"] == "high"
     assert captured["tools"][0]["function"]["name"] == "inspect_file"
@@ -752,7 +752,7 @@ def test_run_subagent_snapshots_and_restores_parent_runtime_context(tmp_path):
             context_limit=16_384,
             subagent_context_limit=8192,
             subagent_max_tool_call_tokens=1024,
-            compaction_enabled=False,
+            compaction_enabled=True,
             event_callback=events.append,
         )
         main_context = main.create_runtime_context()
