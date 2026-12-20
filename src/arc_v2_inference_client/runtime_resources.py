@@ -17,6 +17,7 @@ class RuntimeEvent:
     request_id: str
     sequence: int
     type: str
+    event_id: str | None = None
     timestamp: str | None = None
     stage: str | None = None
     status: str | None = None
@@ -31,13 +32,17 @@ class RuntimeEvent:
         return cls(
             request_id=str(value.get("request_id") or ""),
             sequence=int(value.get("sequence") or 0),
-            type=str(value.get("type") or value.get("event") or "unknown"),
+            type=str(value.get("event_type") or value.get("type") or value.get("event") or "unknown"),
+            event_id=str(value.get("event_id")) if value.get("event_id") is not None else None,
             timestamp=value.get("timestamp"),
             stage=value.get("stage"), status=value.get("status"),
             message=value.get("message"),
             progress=float(value["progress"]) if value.get("progress") is not None else None,
             details=dict(value.get("details") or {}),
-            correlation=dict(value.get("correlation") or {}),
+            correlation=dict(value.get("correlation") or {
+                key: value[key] for key in ("client_id", "session_id", "context_id", "parent_request_id")
+                if value.get(key) is not None
+            }),
             raw=dict(value),
         )
 
@@ -170,7 +175,9 @@ class RuntimeEventResource:
                             if event.sequence > last_sequence:
                                 last_sequence = event.sequence
                                 yield event
-                            if event.status in {"completed", "failed"} and event.type.endswith(("completed","failed")):
+                            if event.type in {"request_completed", "request_failed", "request_cancelled",
+                                              "file_processing_completed", "tool_code_validation_completed",
+                                              "tool_code_validation_failed"}:
                                 return
                         continue
                     if line.startswith(":") or line.startswith("event:") or line.startswith("id:"):
@@ -208,7 +215,9 @@ class AsyncRuntimeEventResource:
                             if event.sequence > last_sequence:
                                 last_sequence = event.sequence
                                 yield event
-                            if event.status in {"completed", "failed"} and event.type.endswith(("completed","failed")):
+                            if event.type in {"request_completed", "request_failed", "request_cancelled",
+                                              "file_processing_completed", "tool_code_validation_completed",
+                                              "tool_code_validation_failed"}:
                                 return
                         continue
                     if line.startswith(":") or line.startswith("event:") or line.startswith("id:"):
