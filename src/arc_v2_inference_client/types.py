@@ -80,6 +80,20 @@ class ToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class AudioResult:
+    """Synthesized audio bytes and the provider metadata returned by Runtime."""
+
+    audio: bytes
+    sample_rate: int | None = None
+    provider: str = "unknown"
+    voice: str = ""
+    content_type: str = "audio/wav"
+
+    def __bytes__(self) -> bytes:
+        return self.audio
+
+
+@dataclass(frozen=True, slots=True)
 class ChatResponse:
     """Typed convenience view over a runtime/OpenAI-compatible response."""
 
