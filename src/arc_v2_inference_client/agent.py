@@ -506,6 +506,82 @@ def _subagent_report(value: Any, task: str) -> dict[str, Any]:
     }
 
 
+_MEMORY_CONTEXT_PREFIX = "Trusted ARC identity and core directives:"
+
+
+def _normalize_system_messages(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Coalesce system instructions into a single leading system message."""
+    copied = [copy.deepcopy(dict(message)) for message in messages]
+    system_messages = [
+        message for message in copied if message.get("role") == "system"
+    ]
+    if not system_messages:
+        return copied
+
+    primary = copy.deepcopy(system_messages[0])
+    contents = [
+        message.get("content")
+        for message in system_messages
+        if message.get("content") is not None
+    ]
+    if len(contents) <= 1:
+        primary["content"] = contents[0] if contents else ""
+    elif all(isinstance(content, str) for content in contents):
+        primary["content"] = "\n\n".join(
+            content for content in contents if content
+        )
+    else:
+        merged_parts: list[Any] = []
+        for content in contents:
+            if isinstance(content, str):
+                if content:
+                    merged_parts.append({"type": "text", "text": content})
+            elif isinstance(content, list):
+                merged_parts.extend(copy.deepcopy(content))
+            else:
+                merged_parts.append({"type": "text", "text": str(content)})
+        primary["content"] = merged_parts
+
+    return [
+        primary,
+        *(message for message in copied if message.get("role") != "system"),
+    ]
+
+
+def _append_system_content(message: dict[str, Any], addition: str) -> None:
+    """Append trusted text to the leading system message without adding a role."""
+    existing = message.get("content")
+    if not existing:
+        message["content"] = addition
+    elif isinstance(existing, str):
+        if addition not in existing:
+            message["content"] = existing + "\n\n" + addition
+    elif isinstance(existing, list):
+        if not any(
+            isinstance(part, Mapping)
+            and addition in str(part.get("text", ""))
+            for part in existing
+        ):
+            message["content"] = [
+                *copy.deepcopy(existing),
+                {"type": "text", "text": addition},
+            ]
+    else:
+        current = str(existing)
+        if addition not in current:
+            message["content"] = current + "\n\n" + addition
+
+
+def _has_memory_system_context(messages: list[dict[str, Any]]) -> bool:
+    return any(
+        message.get("role") == "system"
+        and _MEMORY_CONTEXT_PREFIX in str(message.get("content") or "")
+        for message in messages
+    )
+
+
 class Agent:
     """Client-side agent with local message history and a stateless runtime.
 
@@ -695,15 +771,12 @@ class Agent:
         normalized = [copy.deepcopy(dict(message)) for message in messages if isinstance(message, Mapping)]
         if len(normalized) != len(messages):
             raise ValueError("Every agent message must be a mapping")
-        if self.instructions and (not normalized or normalized[0].get("role") != "system"):
+        if self.instructions and (
+            not normalized or normalized[0].get("role") != "system"
+        ):
             normalized.insert(0, {"role": "system", "content": self.instructions})
-        self._messages = normalized
-        self._memory_initialized = any(
-            message.get("role") == "system"
-            and isinstance(message.get("content"), str)
-            and message["content"].startswith("Trusted ARC identity and core directives:")
-            for message in normalized
-        )
+        self._messages = _normalize_system_messages(normalized)
+        self._memory_initialized = _has_memory_system_context(self._messages)
         if isinstance(state.get("notes"), Mapping):
             self.notes = AgentNotes.from_state(dict(state["notes"]))
             if "notes" in self.tools:
@@ -781,6 +854,7 @@ class Agent:
         if not self.memory_enabled or self._memory_initialized:
             return
         try:
+            self._messages = _normalize_system_messages(self._messages)
             identity = self.client.memory.identity()
             parts = []
             if identity.get("identity"):
@@ -788,9 +862,18 @@ class Agent:
             if identity.get("directives"):
                 parts.append("Core directives:\\n" + str(identity["directives"]))
             if parts:
-                position = 1 if self._messages and self._messages[0].get("role") == "system" else 0
-                self._messages.insert(position, {"role": "system", "content":
-                    "Trusted ARC identity and core directives:\\n" + "\\n\\n".join(parts)})
+                memory_content = (
+                    _MEMORY_CONTEXT_PREFIX
+                    + "\\n"
+                    + "\\n\\n".join(parts)
+                )
+                if self._messages and self._messages[0].get("role") == "system":
+                    _append_system_content(self._messages[0], memory_content)
+                else:
+                    self._messages.insert(0, {
+                        "role": "system",
+                        "content": memory_content,
+                    })
         except Exception as exc:
             self.memory_warning = f"ARC Memory unavailable; continuing without identity context: {exc}"
         finally:
@@ -1683,15 +1766,12 @@ class AsyncAgent:
         normalized = [copy.deepcopy(dict(message)) for message in messages if isinstance(message, Mapping)]
         if len(normalized) != len(messages):
             raise ValueError("Every agent message must be a mapping")
-        if self.instructions and (not normalized or normalized[0].get("role") != "system"):
+        if self.instructions and (
+            not normalized or normalized[0].get("role") != "system"
+        ):
             normalized.insert(0, {"role": "system", "content": self.instructions})
-        self._messages = normalized
-        self._memory_initialized = any(
-            message.get("role") == "system"
-            and isinstance(message.get("content"), str)
-            and message["content"].startswith("Trusted ARC identity and core directives:")
-            for message in normalized
-        )
+        self._messages = _normalize_system_messages(normalized)
+        self._memory_initialized = _has_memory_system_context(self._messages)
         if isinstance(state.get("notes"), Mapping):
             self.notes = AgentNotes.from_state(dict(state["notes"]))
             if "notes" in self.tools:
@@ -1768,6 +1848,7 @@ class AsyncAgent:
         if not self.memory_enabled or self._memory_initialized:
             return
         try:
+            self._messages = _normalize_system_messages(self._messages)
             identity = await self.client.memory.identity()
             parts = []
             if identity.get("identity"):
@@ -1775,9 +1856,18 @@ class AsyncAgent:
             if identity.get("directives"):
                 parts.append("Core directives:\\n" + str(identity["directives"]))
             if parts:
-                position = 1 if self._messages and self._messages[0].get("role") == "system" else 0
-                self._messages.insert(position, {"role": "system", "content":
-                    "Trusted ARC identity and core directives:\\n" + "\\n\\n".join(parts)})
+                memory_content = (
+                    _MEMORY_CONTEXT_PREFIX
+                    + "\\n"
+                    + "\\n\\n".join(parts)
+                )
+                if self._messages and self._messages[0].get("role") == "system":
+                    _append_system_content(self._messages[0], memory_content)
+                else:
+                    self._messages.insert(0, {
+                        "role": "system",
+                        "content": memory_content,
+                    })
         except Exception as exc:
             self.memory_warning = f"ARC Memory unavailable; continuing without identity context: {exc}"
         finally:
