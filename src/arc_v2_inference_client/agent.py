@@ -769,6 +769,8 @@ class Agent:
             request_id = uuid.uuid4().hex
             self.last_request_id = request_id
             trace_events.append(AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "inference"}))
+            if self.event_callback is not None or trace:
+                _subscribe_runtime_events(self.client, request_id, trace_events)
             outgoing = pending_delta if self.runtime_context is not None else self._messages
             pending_delta = []
             if self.runtime_context is not None:
@@ -857,9 +859,12 @@ class Agent:
             generation_messages[system_index]["content"] = existing + "\\n\\n" + protocol
         request_id = uuid.uuid4().hex
         self.last_request_id = request_id
-        _TraceEvents(False, lambda event: _enqueue_event(self.event_callback, event)).append(
-            AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "python_program_generation"})
-        )
+        event_sink = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
+        event_sink.append(AgentEvent("runtime_request_submitted", {
+            "request_id": request_id, "stage": "python_program_generation"
+        }))
+        if self.event_callback is not None or trace:
+            _subscribe_runtime_events(self.client, request_id, event_sink)
         response = self.client.chat.create(
             generation_messages, stream=False, _arc_request_id=request_id,
             _arc_client_id=self.client_id, _arc_session_id=self.session_id, **kwargs,
@@ -948,6 +953,8 @@ class Agent:
             request_id = uuid.uuid4().hex
             self.last_request_id = request_id
             trace_events.append(AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "inference"}))
+            if self.event_callback is not None or trace:
+                _subscribe_runtime_events(self.client, request_id, trace_events)
             outgoing = pending_delta if self.runtime_context is not None else self._messages
             pending_delta = []
             stream = (
@@ -1108,6 +1115,12 @@ class AsyncAgent:
     def flush_events(self) -> None:
         """Wait for queued progress callbacks to finish."""
         flush_agent_events()
+
+    async def aflush_events(self) -> None:
+        """Await active Runtime event readers and queued callbacks."""
+        if _ASYNC_RUNTIME_EVENT_TASKS:
+            await asyncio.gather(*list(_ASYNC_RUNTIME_EVENT_TASKS), return_exceptions=True)
+        await asyncio.to_thread(flush_agent_events)
 
     def add_tools(self, tools: Iterable[Any]) -> None:
         for value in tools:
@@ -1445,6 +1458,9 @@ class AsyncAgent:
             request_id = uuid.uuid4().hex
             self.last_request_id = request_id
             trace_events.append(AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "inference"}))
+            if self.event_callback is not None or trace:
+                _subscribe_async_runtime_events(self.client, request_id, trace_events)
+            await asyncio.sleep(0)
             outgoing = pending_delta if self.runtime_context is not None else self._messages
             pending_delta = []
             if self.runtime_context is not None:
@@ -1554,9 +1570,13 @@ class AsyncAgent:
             generation_messages[system_index]["content"] = existing + "\\n\\n" + protocol
         request_id = uuid.uuid4().hex
         self.last_request_id = request_id
-        _TraceEvents(False, lambda event: _enqueue_event(self.event_callback, event)).append(
-            AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "python_program_generation"})
-        )
+        event_sink = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
+        event_sink.append(AgentEvent("runtime_request_submitted", {
+            "request_id": request_id, "stage": "python_program_generation"
+        }))
+        if self.event_callback is not None or trace:
+            _subscribe_async_runtime_events(self.client, request_id, event_sink)
+        await asyncio.sleep(0)
         response = await self.client.chat.create(
             generation_messages, stream=False, _arc_request_id=request_id,
             _arc_client_id=self.client_id, _arc_session_id=self.session_id, **kwargs,
@@ -1647,6 +1667,9 @@ class AsyncAgent:
             request_id = uuid.uuid4().hex
             self.last_request_id = request_id
             trace_events.append(AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "inference"}))
+            if self.event_callback is not None or trace:
+                _subscribe_async_runtime_events(self.client, request_id, trace_events)
+            await asyncio.sleep(0)
             outgoing = pending_delta if self.runtime_context is not None else self._messages
             pending_delta = []
             stream = (
