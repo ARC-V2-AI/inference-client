@@ -221,9 +221,16 @@ class _Interpreter:
                 args = {item.arg: await self._expr(item.value) for item in node.keywords}
                 return await self._call_tool(name, args)
             function = await self._expr(node.func)
-            if function not in _SAFE_BUILTINS.values() and all(function not in module.values() for module in _SAFE_MODULES.values()):
-                if not (isinstance(node.func, ast.Attribute) and getattr(node.func, "attr", None) in _ALLOWED_METHODS):
-                    raise ToolExecutionError("call target is not allowlisted")
+            safe_module_call = (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in _SAFE_MODULES
+                and node.func.attr in _SAFE_MODULES[node.func.value.id]
+            )
+            safe_method_call = isinstance(node.func, ast.Attribute) and getattr(node.func, "attr", None) in _ALLOWED_METHODS
+            if (function not in _SAFE_BUILTINS.values()
+                    and not safe_module_call and not safe_method_call):
+                raise ToolExecutionError("call target is not allowlisted")
             args = [await self._expr(item) for item in node.args]
             kwargs = {item.arg: await self._expr(item.value) for item in node.keywords if item.arg}
             if any(item.arg is None for item in node.keywords):
@@ -379,11 +386,12 @@ class PythonToolExecutor:
                 result = task.result()
             return result, tuple(interpreter.calls)
         try:
-            result, calls = asyncio.run(run())
-        except RuntimeError as exc:
-            if "running event loop" in str(exc):
-                raise ToolExecutionError("execute() cannot run inside an event loop; use aexecute()") from exc
-            raise
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise ToolExecutionError("execute() cannot run inside an event loop; use aexecute()")
+        result, calls = asyncio.run(run())
         return PythonToolExecution(result, calls, validation, (time.perf_counter()-started)*1000)
 
     async def aexecute(self, program: PythonToolProgram | str, *, cancellation: Any = None) -> PythonToolExecution:
