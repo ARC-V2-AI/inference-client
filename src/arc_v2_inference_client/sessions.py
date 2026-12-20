@@ -143,6 +143,10 @@ class SessionStore:
             raise KeyError(f"session not found: {session_id}")
         return record.state
 
+    def resume(self, session_id: str) -> dict[str, Any]:
+        """Resume a logical session from its durable transcript."""
+        return self.open(session_id)
+
     def list(self, *, limit: int = 50, offset: int = 0) -> list[SessionRecord]:
         if not 1 <= limit <= 500 or offset < 0:
             raise ValueError("limit must be 1..500 and offset must be non-negative")
@@ -159,6 +163,8 @@ class SessionStore:
                              row["updated_at"], state, int(row["schema_version"]))
 
     def search(self, query: str, *, limit: int = 50) -> list[SessionRecord]:
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
         if not query.strip():
             return self.list(limit=limit)
         needle = f"%{query.strip()}%"
@@ -251,6 +257,10 @@ class AsyncSessionStore:
 
     async def open(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return await asyncio.to_thread(self.sync_store.open, *args, **kwargs)
+
+    async def resume(self, session_id: str) -> dict[str, Any]:
+        """Resume a logical session from its durable transcript."""
+        return await self.open(session_id)
 
     async def list(self, *args: Any, **kwargs: Any) -> list[SessionRecord]:
         return await asyncio.to_thread(self.sync_store.list, *args, **kwargs)
