@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from collections.abc import AsyncIterator, Iterator
@@ -22,6 +23,8 @@ def _read_audio_source(
         filename = "audio.wav"
     elif isinstance(source, (str, PathLike)):
         path = Path(source).expanduser()
+        if path.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError("audio payload exceeds the 20 MiB limit")
         payload = path.read_bytes()
         filename = path.name or "audio.wav"
     else:
@@ -68,7 +71,7 @@ class AudioResource:
         language: str | None = None,
     ) -> AudioTranscriptionResult:
         """Transcribe a local audio file or byte payload to plain text."""
-        payload, filename = _read_audio_source(audio)
+        payload, filename = await asyncio.to_thread(_read_audio_source, audio)
         request: dict[str, Any] = {
             "audio": base64.b64encode(payload).decode("ascii"),
             "filename": filename,
