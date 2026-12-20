@@ -140,17 +140,6 @@ class FileResource:
             )
             return _media_file_result(source, data, mime_type, media_kind, request_id, response)
 
-        media_kind = _media_kind(source, data, mime_type)
-        if media_kind is not None:
-            capabilities = await self.client.runtime.capabilities()
-            _check_media_capabilities(media_kind, capabilities)
-            request_id = uuid.uuid4().hex
-            response = await self.client.chat.create(
-                [{"role": "user", "content": _multimodal_message(media_kind, mime_type, data, query)}],
-                stream=False, _arc_request_id=request_id,
-            )
-            return _media_file_result(source, data, mime_type, media_kind, request_id, response)
-
         content_type = _content_type(source, mime_type)
         common: dict[str, Any] = {
             "filename": source.name, "mime_type": mime_type,
@@ -217,6 +206,17 @@ class AsyncFileResource(FileResource):
             raise ValueError(f"file is {size} bytes; configured limit is {self.max_bytes} bytes")
         data = await asyncio.to_thread(source.read_bytes)
         mime_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
+        media_kind = _media_kind(source, data, mime_type)
+        if media_kind is not None:
+            capabilities = await self.client.runtime.capabilities()
+            _check_media_capabilities(media_kind, capabilities)
+            request_id = uuid.uuid4().hex
+            response = await self.client.chat.create(
+                [{"role": "user", "content": _multimodal_message(media_kind, mime_type, data, query)}],
+                stream=False, _arc_request_id=request_id,
+            )
+            return _media_file_result(source, data, mime_type, media_kind, request_id, response)
+
         content_type = _content_type(source, mime_type)
         common: dict[str, Any] = {
             "filename": source.name, "mime_type": mime_type,
