@@ -335,6 +335,10 @@ class Agent:
         session_store: Any = None,
         session_id: str | None = None,
         runtime_context: Any = None,
+        compaction_enabled: bool = True,
+        compaction_threshold: float = 0.78,
+        compaction_recent_turns: int = 4,
+        compaction_summary_tokens: int = 512,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1")
@@ -372,6 +376,15 @@ class Agent:
         self.summary: dict[str, Any] | None = None
         self.archived_transcripts: list[dict[str, Any]] = []
         self.task_state: dict[str, Any] = {}
+        if not 0.5 <= compaction_threshold < 1.0:
+            raise ValueError("compaction_threshold must be between 0.5 and 1.0")
+        if compaction_recent_turns < 1 or compaction_summary_tokens < 64:
+            raise ValueError("compaction_recent_turns must be positive and compaction_summary_tokens >= 64")
+        self.compaction_enabled = bool(compaction_enabled)
+        self.compaction_threshold = float(compaction_threshold)
+        self.compaction_recent_turns = int(compaction_recent_turns)
+        self.compaction_summary_tokens = int(compaction_summary_tokens)
+        self.context_warning: str | None = None
         self.tool_events: list[dict[str, Any]] = []
         self.attachments: list[dict[str, Any]] = []
         self.tools: dict[str, Tool] = {}
@@ -390,7 +403,7 @@ class Agent:
         """Warning from the most recently completed agent response."""
         if self.last_result is None:
             return self.memory_warning
-        return self.last_result.response.warning or self.memory_warning
+        return self.last_result.response.warning or self.memory_warning or self.context_warning
 
     @property
     def messages(self) -> list[dict[str, Any]]:
@@ -635,6 +648,55 @@ class Agent:
             if parent_context is not None and parent_suspended:
                 parent_context.resume()
 
+    def _preflight_context(self) -> bool:
+        """Inspect the prospective transcript and compact before it exceeds the budget."""
+        if not self.compaction_enabled:
+            return False
+        try:
+            check = self.client.context.check(
+                self._messages,
+                max_output_tokens=self.defaults.get("max_output_tokens"),
+                context_limit=self.defaults.get("context_limit"),
+                context_overflow="reject",
+            )
+        except Exception as exc:
+            self.context_warning = f"Context inspection unavailable; Runtime enforcement remains active: {exc}"
+            return False
+        prompt_tokens, context_window = check.prompt_tokens, check.context_window
+        if prompt_tokens is None or context_window is None:
+            return False
+        output_budget = int(self.defaults.get("max_output_tokens") or 1024)
+        usable = max(1, context_window - output_budget)
+        if check.fits is not False and prompt_tokens / usable < self.compaction_threshold:
+            return False
+        result = self.compact(
+            keep_recent_turns=self.compaction_recent_turns,
+            max_summary_tokens=self.compaction_summary_tokens,
+        )
+        if not result.get("compacted"):
+            if check.fits is False:
+                raise AgentLoopError(
+                    "The protected Agent context and newest turn do not fit; no content was removed."
+                )
+            return False
+        if self.runtime_context is None:
+            return False
+        old_context = self.runtime_context
+        try:
+            old_context.release()
+        except Exception:
+            pass
+        self.runtime_context = None
+        try:
+            context = self.client.contexts.create(
+                self._messages, client_id=self.client_id, session_id=self.session_id
+            )
+            self.attach_runtime_context(context)
+            return True
+        except Exception as exc:
+            self.context_warning = f"Retained context could not be reseeded after compaction; using stateless requests: {exc}"
+            return False
+
     def run(
         self,
         prompt: str,
@@ -646,7 +708,8 @@ class Agent:
         started_at = time.perf_counter()
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
         self._messages.append(user_message)
-        pending_delta: list[dict[str, Any]] = [user_message]
+        context_reseeded = self._preflight_context()
+        pending_delta: list[dict[str, Any]] = [] if context_reseeded else [user_message]
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         if response_model is not None:
@@ -717,7 +780,15 @@ class Agent:
         from dataclasses import asdict
         from .python_tools import PythonAgentRunResult, PythonToolProgram
 
+        saved_context = self.runtime_context
+        if saved_context is not None:
+            try:
+                saved_context.suspend()
+            except Exception:
+                pass
+            self.runtime_context = None
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
+        self._preflight_context()
         self._messages.append(user_message)
         registry = {name: spec.parameters for name, spec in self.tools.items()}
         protocol = (
@@ -790,6 +861,14 @@ class Agent:
             "Do not repeat the program; explain the result clearly.",
             trace=trace, **kwargs,
         )
+        if saved_context is not None:
+            try:
+                refreshed = self.client.contexts.create(
+                    self._messages, client_id=self.client_id, session_id=self.session_id
+                )
+                self.attach_runtime_context(refreshed)
+            except Exception as exc:
+                self.context_warning = f"Retained context could not be restored after Python orchestration: {exc}"
         return PythonAgentRunResult(program, execution, answer)
 
     def stream(
@@ -798,7 +877,8 @@ class Agent:
         started_at = time.perf_counter()
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
         self._messages.append(user_message)
-        pending_delta: list[dict[str, Any]] = [user_message]
+        context_reseeded = self._preflight_context()
+        pending_delta: list[dict[str, Any]] = [] if context_reseeded else [user_message]
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
@@ -900,6 +980,10 @@ class AsyncAgent:
         session_store: Any = None,
         session_id: str | None = None,
         runtime_context: Any = None,
+        compaction_enabled: bool = True,
+        compaction_threshold: float = 0.78,
+        compaction_recent_turns: int = 4,
+        compaction_summary_tokens: int = 512,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1")
@@ -937,6 +1021,15 @@ class AsyncAgent:
         self.summary: dict[str, Any] | None = None
         self.archived_transcripts: list[dict[str, Any]] = []
         self.task_state: dict[str, Any] = {}
+        if not 0.5 <= compaction_threshold < 1.0:
+            raise ValueError("compaction_threshold must be between 0.5 and 1.0")
+        if compaction_recent_turns < 1 or compaction_summary_tokens < 64:
+            raise ValueError("compaction_recent_turns must be positive and compaction_summary_tokens >= 64")
+        self.compaction_enabled = bool(compaction_enabled)
+        self.compaction_threshold = float(compaction_threshold)
+        self.compaction_recent_turns = int(compaction_recent_turns)
+        self.compaction_summary_tokens = int(compaction_summary_tokens)
+        self.context_warning: str | None = None
         self.tool_events: list[dict[str, Any]] = []
         self.attachments: list[dict[str, Any]] = []
         self.tools: dict[str, Tool] = {}
@@ -1197,6 +1290,55 @@ class AsyncAgent:
             if parent_context is not None and parent_suspended:
                 await parent_context.resume()
 
+    async def _preflight_context(self) -> bool:
+        """Async context preflight; returns True when the retained context was reseeded."""
+        if not self.compaction_enabled:
+            return False
+        try:
+            check = await self.client.context.check(
+                self._messages,
+                max_output_tokens=self.defaults.get("max_output_tokens"),
+                context_limit=self.defaults.get("context_limit"),
+                context_overflow="reject",
+            )
+        except Exception as exc:
+            self.context_warning = f"Context inspection unavailable; Runtime enforcement remains active: {exc}"
+            return False
+        prompt_tokens, context_window = check.prompt_tokens, check.context_window
+        if prompt_tokens is None or context_window is None:
+            return False
+        output_budget = int(self.defaults.get("max_output_tokens") or 1024)
+        usable = max(1, context_window - output_budget)
+        if check.fits is not False and prompt_tokens / usable < self.compaction_threshold:
+            return False
+        result = await self.compact(
+            keep_recent_turns=self.compaction_recent_turns,
+            max_summary_tokens=self.compaction_summary_tokens,
+        )
+        if not result.get("compacted"):
+            if check.fits is False:
+                raise AgentLoopError(
+                    "The protected Agent context and newest turn do not fit; no content was removed."
+                )
+            return False
+        if self.runtime_context is None:
+            return False
+        old_context = self.runtime_context
+        try:
+            await old_context.release()
+        except Exception:
+            pass
+        self.runtime_context = None
+        try:
+            context = await self.client.contexts.create(
+                self._messages, client_id=self.client_id, session_id=self.session_id
+            )
+            self.attach_runtime_context(context)
+            return True
+        except Exception as exc:
+            self.context_warning = f"Retained context could not be reseeded after compaction; using stateless requests: {exc}"
+            return False
+
     async def run(
         self,
         prompt: str,
@@ -1208,7 +1350,8 @@ class AsyncAgent:
         started_at = time.perf_counter()
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
         self._messages.append(user_message)
-        pending_delta: list[dict[str, Any]] = [user_message]
+        context_reseeded = await self._preflight_context()
+        pending_delta: list[dict[str, Any]] = [] if context_reseeded else [user_message]
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         if response_model is not None:
@@ -1305,7 +1448,15 @@ class AsyncAgent:
         from dataclasses import asdict
         from .python_tools import PythonAgentRunResult, PythonToolProgram
 
+        saved_context = self.runtime_context
+        if saved_context is not None:
+            try:
+                await saved_context.suspend()
+            except Exception:
+                pass
+            self.runtime_context = None
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
+        await self._preflight_context()
         self._messages.append(user_message)
         registry = {name: spec.parameters for name, spec in self.tools.items()}
         protocol = (
@@ -1380,6 +1531,14 @@ class AsyncAgent:
             "Do not repeat the program; explain the result clearly.",
             trace=trace, **kwargs,
         )
+        if saved_context is not None:
+            try:
+                refreshed = await self.client.contexts.create(
+                    self._messages, client_id=self.client_id, session_id=self.session_id
+                )
+                self.attach_runtime_context(refreshed)
+            except Exception as exc:
+                self.context_warning = f"Retained context could not be restored after Python orchestration: {exc}"
         return PythonAgentRunResult(program, execution, answer)
 
     async def stream(
@@ -1388,7 +1547,8 @@ class AsyncAgent:
         started_at = time.perf_counter()
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
         self._messages.append(user_message)
-        pending_delta: list[dict[str, Any]] = [user_message]
+        context_reseeded = await self._preflight_context()
+        pending_delta: list[dict[str, Any]] = [] if context_reseeded else [user_message]
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
