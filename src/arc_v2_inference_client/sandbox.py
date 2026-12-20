@@ -107,6 +107,7 @@ class Sandbox:
         limits: SandboxLimits | None = None,
         bwrap_path: str | None = None,
         env: Mapping[str, str] | None = None,
+        share_network: bool = False,
     ) -> None:
         if sys.platform != "linux":
             raise SandboxUnavailableError("The bubblewrap sandbox is currently supported only on Linux.")
@@ -126,6 +127,7 @@ class Sandbox:
                 "prlimit (util-linux) is required to enforce process resource limits."
             )
         self.env = self._validate_env(env or {})
+        self.share_network = bool(share_network)
         self._processes: dict[str, _ProcessRecord] = {}
         self._lock = threading.RLock()
         self._closed = False
@@ -153,7 +155,7 @@ class Sandbox:
                 "available": self.available,
                 "backend": "bubblewrap",
                 "workspace": str(self.workspace),
-                "network": "disabled",
+                "network": "shared with host" if self.share_network else "disabled",
                 "active_processes": sum(
                     1 for record in self._processes.values()
                     if record.process.poll() is None
@@ -242,6 +244,9 @@ class Sandbox:
             "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
             "--setenv", "LANG", "C.UTF-8",
         ]
+        if self.share_network:
+            # bwrap explicitly documents --share-net as overriding --unshare-all.
+            args.append("--share-net")
         for key, value in {**self.env, **child_env}.items():
             args.extend(["--setenv", key, value])
         args.extend([
