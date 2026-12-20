@@ -53,9 +53,9 @@ def _media_kind(path: Path, data: bytes, mime_type: str) -> str | None:
         return "audio"
     if mime_type.startswith("video/") or suffix in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}:
         return "video"
-    if data.startswith((b"\x89PNG", b"\xff\\xd8\xff", b"GIF87a", b"GIF89a")):
+    if data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
         return "image"
-    if data.startswith((b"ID3", b"fLaC", b"OggS")) or (len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE"):
+    if data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
         return "audio"
     if len(data) >= 12 and data[4:8] == b"ftyp":
         return "video"
@@ -92,6 +92,21 @@ def _check_media_capabilities(kind: str, raw: dict[str, Any]) -> None:
         raise ValueError("The loaded Runtime has no native audio input or configured audio transcription fallback.")
     if kind == "video" and not ({"video", "image"} & native):
         raise ValueError("Video processing requires native video support or an image-capable model for frame sampling.")
+
+
+def _unsupported_media_file_result(
+    source: Path, data: bytes, mime_type: str, kind: str, warning: str,
+    capabilities: dict[str, Any],
+) -> FileResult:
+    return FileResult(
+        source=str(source.resolve()), filename=source.name, mime_type=mime_type,
+        detected_kind=kind, text="",
+        source_sha256=hashlib.sha256(data).hexdigest(),
+        source_size_bytes=len(data), supported=False, partial=True,
+        warnings=(warning,),
+        metadata={"route": "chat/completions", "modality": kind},
+        raw={"capabilities": capabilities},
+    )
 
 
 def _media_file_result(
@@ -132,7 +147,12 @@ class FileResource:
         media_kind = _media_kind(source, data, mime_type)
         if media_kind is not None:
             capabilities = self.client.runtime.capabilities()
-            _check_media_capabilities(media_kind, capabilities)
+            try:
+                _check_media_capabilities(media_kind, capabilities)
+            except ValueError as exc:
+                return _unsupported_media_file_result(
+                    source, data, mime_type, media_kind, str(exc), capabilities
+                )
             request_id = uuid.uuid4().hex
             response = self.client.chat.create(
                 [{"role": "user", "content": _multimodal_message(media_kind, mime_type, data, query)}],
@@ -209,7 +229,12 @@ class AsyncFileResource(FileResource):
         media_kind = _media_kind(source, data, mime_type)
         if media_kind is not None:
             capabilities = await self.client.runtime.capabilities()
-            _check_media_capabilities(media_kind, capabilities)
+            try:
+                _check_media_capabilities(media_kind, capabilities)
+            except ValueError as exc:
+                return _unsupported_media_file_result(
+                    source, data, mime_type, media_kind, str(exc), capabilities
+                )
             request_id = uuid.uuid4().hex
             response = await self.client.chat.create(
                 [{"role": "user", "content": _multimodal_message(media_kind, mime_type, data, query)}],
