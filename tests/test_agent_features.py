@@ -498,3 +498,94 @@ def test_runtime_event_stream_flushes_final_event_without_blank_terminator(tmp_p
         events = list(client.events.stream("req-final"))
     assert len(events) == 1
     assert events[0].type == "request_completed"
+
+
+
+def test_compaction_summary_parser_accepts_markdown_fenced_json():
+    from arc_v2_inference_client.agent import _extract_json_object
+
+    parsed = _extract_json_object(
+        'Here is the summary:\\n```json\\n{"goal":"Fix Tetris","constraints":[],"important_facts":[],"decisions":[],"completed_tasks":[],"open_tasks":[],"next_action":"Run the game"}\\n```'
+    )
+    assert parsed["goal"] == "Fix Tetris"
+    assert parsed["next_action"] == "Run the game"
+
+
+def test_compaction_summary_parser_extracts_json_from_preamble():
+    from arc_v2_inference_client.agent import _extract_json_object
+
+    parsed = _extract_json_object(
+        'Summary follows: {"goal":"Repair the game","next_action":"Test it"}'
+    )
+    assert parsed == {"goal": "Repair the game", "next_action": "Test it"}
+
+
+def test_compaction_summary_parser_rejects_truncated_json():
+    from arc_v2_inference_client.agent import _extract_json_object
+
+    with pytest.raises(ValueError, match="complete JSON object"):
+        _extract_json_object('```json\\n{"goal":"Fix the game","constraints":[')
+
+
+def test_deterministic_compaction_fallback_preserves_recent_user_context():
+    from arc_v2_inference_client.agent import _fallback_summary
+
+    summary = _fallback_summary(
+        [
+            {"role": "user", "content": "Earlier task"},
+            {"role": "assistant", "content": "Earlier answer"},
+            {"role": "user", "content": "Fix the Tetris controls and test them."},
+        ],
+        "JSON output was truncated",
+    )
+    assert summary["goal"] == "Fix the Tetris controls and test them."
+    assert summary["summary_source"] == "deterministic_fallback"
+    assert any("Earlier answer" in item for item in summary["important_facts"])
+    assert "archived transcript" in summary["next_action"]
+
+
+def test_compact_uses_deterministic_fallback_when_model_json_is_invalid(tmp_path):
+    summary_response = '```json\\n{"goal":"Fix Tetris","constraints":['
+
+    def runtime_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v1/chat/completions"):
+            return httpx.Response(200, json={
+                "id": "chat-summary",
+                "choices": [{
+                    "message": {"role": "assistant", "content": summary_response},
+                    "finish_reason": "length",
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 32, "total_tokens": 132},
+            })
+        if request.url.path.endswith("/v1/context/inspect"):
+            return httpx.Response(200, json={
+                "prompt_tokens": 100,
+                "context_window": 4096,
+                "remaining_tokens": 3000,
+                "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    with InferenceClient(
+        config=_config(tmp_path),
+        transport=httpx.MockTransport(runtime_handler),
+    ) as client:
+        agent = client.agent(instructions="Be concise.", compaction_enabled=False)
+        agent.restore_state({
+            "schema_version": 1,
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Earlier game specification"},
+                {"role": "assistant", "content": "Earlier code review findings"},
+                {"role": "user", "content": "Fix the Tetris controls and add scoring."},
+                {"role": "assistant", "content": "I will inspect the project first."},
+                {"role": "user", "content": "Make the game playable and verify it."},
+            ],
+        })
+        result = agent.compact(keep_recent_turns=1, max_summary_tokens=512)
+
+    assert result["compacted"] is True
+    assert agent.summary is not None
+    assert agent.summary["summary_source"] == "deterministic_fallback"
+    assert "Make the game playable" in agent.summary["goal"]
+    assert agent.context_warning is not None
