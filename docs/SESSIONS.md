@@ -42,7 +42,7 @@ async with AsyncInferenceClient() as client:
 `SessionStore(path=None)` implements:
 - `create(state=None, title="New conversation", session_id=None)`
 - `save(session_id, state, title=None)`
-- `get(session_id)`, `open(session_id)`
+- `get(session_id)`, `open(session_id)`, `resume(session_id)`
 - `list(limit=50, offset=0)`, `search(query, limit=50)`
 - `rename(session_id, title)`, `delete(session_id)`
 - `export(session_id)`, `import_session(document, session_id=None)`
@@ -50,7 +50,8 @@ async with AsyncInferenceClient() as client:
 
 The default database uses SQLite WAL mode and transaction boundaries. The
 session schema version is 1. Agent `export_state()` returns JSON-compatible
-logical state: messages, title, Notes, summary, task state, tool audit events,
+logical state: messages, title, Notes, current summary and versioned summary history,
+task state, tool audit events,
 attachment references, archived transcript references and an optional Runtime
 context manifest. Runtime context IDs are not treated as durable transcript
 state; restoring an exported Agent detaches the old process-local context.
