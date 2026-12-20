@@ -1021,3 +1021,71 @@ def test_agent_reset_releases_the_retained_runtime_context(tmp_path):
     assert calls == ["released"]
     assert agent.runtime_context is None
     assert agent.messages == [{"role": "system", "content": "Keep the task safe."}]
+
+
+
+def test_large_native_tool_arguments_are_archived_after_execution_before_next_request(tmp_path):
+    payload = "<style>\n" + ("body { color: rebeccapurple; }\n" * 700) + "</style>"
+    observed = {"executed": None, "retained": None, "requests": 0}
+
+    @tool
+    def write_file(path: str, content: str) -> dict:
+        observed["executed"] = content
+        return {"ok": True, "path": path, "characters_written": len(content)}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={})
+        observed["requests"] += 1
+        body = json.loads(request.content)
+        if observed["requests"] == 1:
+            return httpx.Response(200, json={
+                "id": "tool-request",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call-write",
+                            "type": "function",
+                            "function": {
+                                "name": "write_file",
+                                "arguments": json.dumps({"path": "site.css", "content": payload}),
+                            },
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {},
+            })
+        retained_call = next(
+            call for message in body["messages"] if message.get("role") == "assistant"
+            for call in message.get("tool_calls", [])
+        )
+        observed["retained"] = json.loads(retained_call["function"]["arguments"])
+        return httpx.Response(200, json={
+            "id": "final",
+            "choices": [{
+                "message": {"role": "assistant", "content": "The file was written."},
+                "finish_reason": "stop",
+            }],
+            "usage": {},
+        })
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(
+            instructions="Use the provided tools.",
+            tools=[write_file],
+            memory=False,
+            enable_notes=False,
+            compaction_enabled=False,
+        )
+        result = agent.run("Write the stylesheet.")
+
+    assert result.text == "The file was written."
+    assert observed["requests"] == 2
+    assert observed["executed"] == payload
+    assert observed["retained"]["path"] == "site.css"
+    assert "[ARC archived" in observed["retained"]["content"]
+    assert len(observed["retained"]["content"]) < 500
+    assert agent.messages[-3]["role"] == "assistant"
