@@ -138,7 +138,7 @@ def test_sync_audio_stream_surfaces_mid_stream_error():
 def test_async_audio_stream_yields_chunks():
     async def run() -> None:
         packet = _audio_packet()
-        body = json.dumps(packet) + "\\n"
+        body = json.dumps(packet) + chr(10)
 
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(200, content=body.encode("utf-8"))
