@@ -432,6 +432,8 @@ class PythonToolExecutor:
                        "tools": {name: spec.parameters for name, spec in self.tools.items()},
                        "max_iterations": self.max_iterations, "repair_missing_imports": True},
         )
+        self.last_validation = validation
+        self.last_calls = ()
         if not validation.get("valid"):
             raise ToolExecutionError(f"Runtime rejected Python tool program: {validation.get('diagnostics', [])}")
         started = time.perf_counter()
