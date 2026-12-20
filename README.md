@@ -219,6 +219,11 @@ with InferenceClient() as client:
 ```
 
 The async client exposes the same API with `await client.audio.synthesize(...)`.
+Use `client.audio.stream(...)` (or `async for` on the async client) to consume
+JSONL audio chunks. Each `AudioChunk` contains PCM16 bytes, sample rate, provider,
+voice, sequence number and the text associated with the chunk. The SDK does not
+play audio automatically; applications control buffering and playback.
+
 Use `client.audio.providers()` to inspect STT/TTS providers, available
 languages and loaded voice state. Language is selected per request; the SDK
 can segment mixed German/English responses and synthesize the segments in order.
@@ -276,7 +281,8 @@ not load `.env` files automatically.
 | `client.chat.create(...)` | `POST /v1/chat/completions` | Stateless chat and streaming |
 | `client.completions.create(...)` | `POST /v1/completions` | Text completion |
 | `client.embeddings.create(...)` | `POST /v1/embeddings` | Embeddings |
-| `client.audio.synthesize(...)` | `POST /v1/audio/speech` | Local TTS audio bytes and provider metadata |
+| `client.audio.synthesize(...)` | `POST /v1/audio/speech` | Local TTS WAV bytes and provider metadata |
+| `client.audio.stream(...)` | `POST /v1/audio/speech` | Stream JSONL PCM audio chunks with text alignment |
 | `client.audio.providers()` | `GET /v1/runtime/audio/providers` | STT/TTS provider status |
 | `client.files.read(path)` | `POST /v1/content/process` or multimodal chat | Automatic file ingestion |
 | `client.sessions.*` | Local SQLite | Durable transcript sessions |
