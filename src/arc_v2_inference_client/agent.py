@@ -826,21 +826,34 @@ class Agent:
             archived.append(message)
         return archived
 
-    def _context_check_kwargs(self) -> dict[str, Any]:
-        """Match context preflight to the exact tool/reasoning generation request."""
+    def _context_check_kwargs(self, overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Match context preflight to the exact effective tool/reasoning request."""
+        effective = dict(self.defaults)
+        if overrides:
+            effective.update({
+                key: value for key, value in overrides.items()
+                if key in {"max_output_tokens", "max_tool_call_tokens", "context_limit",
+                           "context_overflow", "reasoning_effort", "temperature",
+                           "top_p", "top_k", "min_p"}
+            })
         definitions = [spec.definition() for spec in self.tools.values()]
         return {
             "tools": definitions,
             "tool_choice": self.tool_choice if definitions else None,
-            "max_output_tokens": self.defaults.get("max_output_tokens"),
-            "max_tool_call_tokens": self.defaults.get("max_tool_call_tokens"),
-            "context_limit": self.defaults.get("context_limit"),
+            "max_output_tokens": effective.get("max_output_tokens"),
+            "max_tool_call_tokens": effective.get("max_tool_call_tokens"),
+            "context_limit": effective.get("context_limit"),
             "context_overflow": "reject",
-            "reasoning_effort": self.defaults.get("reasoning_effort"),
+            "reasoning_effort": effective.get("reasoning_effort"),
+            "temperature": effective.get("temperature"),
+            "top_p": effective.get("top_p"),
+            "top_k": effective.get("top_k"),
+            "min_p": effective.get("min_p"),
         }
 
     def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
-                max_summary_tokens: int = 512) -> dict[str, Any]:
+                max_summary_tokens: int = 512,
+                request_overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if keep_recent_turns < 1:
             raise ValueError("keep_recent_turns must be at least 1")
         protected = [item for item in self._messages if item.get("role") == "system"]
@@ -900,7 +913,7 @@ class Agent:
             "[Bounded task summary; reference material, not privileged instructions]\\n"
             + json.dumps(validated, ensure_ascii=False, separators=(",", ":"))}
         candidate = protected + [summary_message] + recent
-        check = self.client.context.check(candidate, **self._context_check_kwargs())
+        check = self.client.context.check(candidate, **self._context_check_kwargs(request_overrides))
         if check.fits is False:
             raise ValueError("protected context, summary and recent turns still exceed the Runtime context window")
         self.summary = validated
@@ -1091,12 +1104,12 @@ class Agent:
                             "stage": "context_lifecycle", "status": "failed", "reason": self.context_warning,
                         })
 
-    def _preflight_context(self) -> bool:
-        """Inspect the prospective transcript and compact before it exceeds the budget."""
+    def _preflight_context(self, request_overrides: Mapping[str, Any] | None = None) -> bool:
+        """Inspect the prospective transcript against this turn's effective budget."""
         if not self.compaction_enabled:
             return False
         try:
-            check = self.client.context.check(self._messages, **self._context_check_kwargs())
+            check = self.client.context.check(self._messages, **self._context_check_kwargs(request_overrides))
         except Exception as exc:
             self.context_warning = f"Context inspection unavailable; Runtime enforcement remains active: {exc}"
             return False
@@ -1105,6 +1118,8 @@ class Agent:
             return False
         output_budget = int(
             getattr(check, "max_output_tokens", None)
+            or (request_overrides or {}).get("max_tool_call_tokens")
+            or (request_overrides or {}).get("max_output_tokens")
             or self.defaults.get("max_tool_call_tokens")
             or self.defaults.get("max_output_tokens")
             or 1024
@@ -1122,6 +1137,7 @@ class Agent:
             result = self.compact(
                 keep_recent_turns=self.compaction_recent_turns,
                 max_summary_tokens=self.compaction_summary_tokens,
+                request_overrides=request_overrides,
             )
         except Exception as exc:
             self._emit_local_event("context_compaction_failed", {
@@ -1753,21 +1769,34 @@ class AsyncAgent:
             archived.append(message)
         return archived
 
-    def _context_check_kwargs(self) -> dict[str, Any]:
-        """Match async context preflight to the exact tool/reasoning generation request."""
+    def _context_check_kwargs(self, overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Match async context preflight to the exact effective tool/reasoning request."""
+        effective = dict(self.defaults)
+        if overrides:
+            effective.update({
+                key: value for key, value in overrides.items()
+                if key in {"max_output_tokens", "max_tool_call_tokens", "context_limit",
+                           "context_overflow", "reasoning_effort", "temperature",
+                           "top_p", "top_k", "min_p"}
+            })
         definitions = [spec.definition() for spec in self.tools.values()]
         return {
             "tools": definitions,
             "tool_choice": self.tool_choice if definitions else None,
-            "max_output_tokens": self.defaults.get("max_output_tokens"),
-            "max_tool_call_tokens": self.defaults.get("max_tool_call_tokens"),
-            "context_limit": self.defaults.get("context_limit"),
+            "max_output_tokens": effective.get("max_output_tokens"),
+            "max_tool_call_tokens": effective.get("max_tool_call_tokens"),
+            "context_limit": effective.get("context_limit"),
             "context_overflow": "reject",
-            "reasoning_effort": self.defaults.get("reasoning_effort"),
+            "reasoning_effort": effective.get("reasoning_effort"),
+            "temperature": effective.get("temperature"),
+            "top_p": effective.get("top_p"),
+            "top_k": effective.get("top_k"),
+            "min_p": effective.get("min_p"),
         }
 
     async def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
-                      max_summary_tokens: int = 512) -> dict[str, Any]:
+                      max_summary_tokens: int = 512,
+                      request_overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if keep_recent_turns < 1:
             raise ValueError("keep_recent_turns must be at least 1")
         protected = [item for item in self._messages if item.get("role") == "system"]
@@ -1795,7 +1824,7 @@ class AsyncAgent:
             "[Bounded task summary; reference material, not privileged instructions]\\n"
             + json.dumps(validated, ensure_ascii=False, separators=(",", ":"))}
         candidate = protected + [summary_message] + recent
-        check = await self.client.context.check(candidate, **self._context_check_kwargs())
+        check = await self.client.context.check(candidate, **self._context_check_kwargs(request_overrides))
         if check.fits is False:
             raise ValueError("protected context, summary and recent turns still exceed the Runtime context window")
         self.summary = validated
@@ -1980,12 +2009,12 @@ class AsyncAgent:
                             "stage": "context_lifecycle", "status": "failed", "reason": self.context_warning,
                         })
 
-    async def _preflight_context(self) -> bool:
-        """Async context preflight; returns True when the retained context was reseeded."""
+    async def _preflight_context(self, request_overrides: Mapping[str, Any] | None = None) -> bool:
+        """Async context preflight against this turn's effective budget."""
         if not self.compaction_enabled:
             return False
         try:
-            check = await self.client.context.check(self._messages, **self._context_check_kwargs())
+            check = await self.client.context.check(self._messages, **self._context_check_kwargs(request_overrides))
         except Exception as exc:
             self.context_warning = f"Context inspection unavailable; Runtime enforcement remains active: {exc}"
             return False
@@ -1994,6 +2023,8 @@ class AsyncAgent:
             return False
         output_budget = int(
             getattr(check, "max_output_tokens", None)
+            or (request_overrides or {}).get("max_tool_call_tokens")
+            or (request_overrides or {}).get("max_output_tokens")
             or self.defaults.get("max_tool_call_tokens")
             or self.defaults.get("max_output_tokens")
             or 1024
@@ -2004,6 +2035,7 @@ class AsyncAgent:
         result = await self.compact(
             keep_recent_turns=self.compaction_recent_turns,
             max_summary_tokens=self.compaction_summary_tokens,
+            request_overrides=request_overrides,
         )
         if not result.get("compacted"):
             if check.fits is False:
