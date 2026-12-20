@@ -1032,7 +1032,13 @@ class Agent:
                     "reason": f"{type(exc).__name__}: {exc}",
                 })
             try:
-                result = child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
+                child_kwargs = dict(kwargs)
+                child_kwargs.setdefault("trace", True)
+                result = child.run(
+                    "Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n"
+                    + prompt,
+                    **child_kwargs,
+                )
                 # The event callback is intentionally low-payload. Forward the
                 # retained full trace after completion so a UI can populate the
                 # expandable argument/result panels without leaking them through
@@ -1045,7 +1051,7 @@ class Agent:
                                 dict(trace_event.data or {}),
                             )
                 try:
-                    report = json.loads(result.text)
+                    report = _extract_json_object(result.text)
                 except (ValueError, TypeError):
                     report = {"task": prompt, "findings": result.text,
                               "limitations": ["Subagent did not return valid JSON."]}
@@ -1967,7 +1973,7 @@ class AsyncAgent:
             try:
                 result = await child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
                 try:
-                    report = json.loads(result.text)
+                    report = _extract_json_object(result.text)
                 except (ValueError, TypeError):
                     report = {"task": prompt, "findings": result.text,
                               "limitations": ["Subagent did not return valid JSON."]}

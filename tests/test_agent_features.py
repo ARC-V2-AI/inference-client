@@ -772,3 +772,69 @@ def test_run_subagent_snapshots_and_restores_parent_runtime_context(tmp_path):
     assert any(event.type == "subagent_parent_context_suspended" for event in events)
     assert any(event.type == "subagent_parent_context_resumed" for event in events)
     assert main.runtime_context.id == main_context.id
+
+
+
+def test_agent_preflight_uses_per_turn_tool_and_reasoning_overrides(tmp_path):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            captured.update(json.loads(request.content))
+            return httpx.Response(200, json={
+                "prompt_tokens": 64,
+                "max_output_tokens": 2304,
+                "context_window": 8192,
+                "remaining_tokens": 5800,
+                "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    @tool
+    def inspect_file(path: str) -> str:
+        return path
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(
+            tools=[inspect_file],
+            max_output_tokens=512,
+            max_tool_call_tokens=1024,
+            reasoning_effort="low",
+            compaction_enabled=True,
+        )
+        agent._preflight_context({
+            "max_output_tokens": 768,
+            "max_tool_call_tokens": 2048,
+            "context_limit": 8192,
+            "reasoning_effort": "high",
+        })
+
+    assert captured["max_output_tokens"] == 768
+    assert captured["max_tool_call_tokens"] == 2048
+    assert captured["reasoning_effort"] == "high"
+    assert captured["tools"][0]["function"]["name"] == "inspect_file"
+
+
+def test_agent_reset_releases_the_retained_runtime_context(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/runtime/contexts"):
+            return httpx.Response(200, json={"context_id": "ctx-reset"})
+        if request.method == "DELETE" and request.url.path.endswith("/runtime/contexts/ctx-reset"):
+            calls.append("released")
+            return httpx.Response(200, json={"released": True})
+        return httpx.Response(200, json={"status": "active"})
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(instructions="Keep the task safe.")
+        agent.create_runtime_context()
+        agent.reset()
+
+    assert calls == ["released"]
+    assert agent.runtime_context is None
+    assert agent.messages == [{"role": "system", "content": "Keep the task safe."}]
