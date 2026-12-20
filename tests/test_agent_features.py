@@ -498,3 +498,343 @@ def test_runtime_event_stream_flushes_final_event_without_blank_terminator(tmp_p
         events = list(client.events.stream("req-final"))
     assert len(events) == 1
     assert events[0].type == "request_completed"
+
+
+
+def test_compaction_summary_parser_accepts_markdown_fenced_json():
+    from arc_v2_inference_client.agent import _extract_json_object
+
+    fenced = chr(10).join([
+        "```json",
+        '{"goal":"Fix Tetris","constraints":[],"important_facts":[],"decisions":[],"completed_tasks":[],"open_tasks":[],"next_action":"Run the game"}',
+        "```",
+    ])
+    parsed = _extract_json_object(fenced)
+    assert parsed["goal"] == "Fix Tetris"
+    assert parsed["next_action"] == "Run the game"
+
+
+def test_compaction_summary_parser_extracts_json_from_preamble():
+    from arc_v2_inference_client.agent import _extract_json_object
+
+    parsed = _extract_json_object(
+        'Summary follows: {"goal":"Repair the game","next_action":"Test it"}'
+    )
+    assert parsed == {"goal": "Repair the game", "next_action": "Test it"}
+
+
+def test_compaction_summary_parser_rejects_truncated_json():
+    from arc_v2_inference_client.agent import _extract_json_object
+
+    with pytest.raises(ValueError, match="complete JSON object"):
+        _extract_json_object(chr(10).join(["```json", '{"goal":"Fix the game","constraints":[']))
+
+
+def test_deterministic_compaction_fallback_preserves_recent_user_context():
+    from arc_v2_inference_client.agent import _fallback_summary
+
+    summary = _fallback_summary(
+        [
+            {"role": "user", "content": "Earlier task"},
+            {"role": "assistant", "content": "Earlier answer"},
+            {"role": "user", "content": "Fix the Tetris controls and test them."},
+        ],
+        "JSON output was truncated",
+    )
+    assert summary["goal"] == "Fix the Tetris controls and test them."
+    assert summary["summary_source"] == "deterministic_fallback"
+    assert any("Earlier answer" in item for item in summary["important_facts"])
+    assert "missing details" in summary["next_action"]
+
+
+def test_compact_uses_deterministic_fallback_when_model_json_is_invalid(tmp_path):
+    summary_response = chr(10).join(["```json", '{"goal":"Fix Tetris","constraints":['])
+
+    def runtime_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v1/chat/completions"):
+            return httpx.Response(200, json={
+                "id": "chat-summary",
+                "choices": [{
+                    "message": {"role": "assistant", "content": summary_response},
+                    "finish_reason": "length",
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 32, "total_tokens": 132},
+            })
+        if request.url.path.endswith("/v1/context/inspect"):
+            return httpx.Response(200, json={
+                "prompt_tokens": 100,
+                "context_window": 4096,
+                "remaining_tokens": 3000,
+                "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    with InferenceClient(
+        config=_config(tmp_path),
+        transport=httpx.MockTransport(runtime_handler),
+    ) as client:
+        events = []
+        agent = client.agent(
+            instructions="Be concise.",
+            compaction_enabled=False,
+            event_callback=events.append,
+        )
+        agent.restore_state({
+            "schema_version": 1,
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Earlier game specification"},
+                {"role": "assistant", "content": "Earlier code review findings"},
+                {"role": "user", "content": "Fix the Tetris controls and add scoring."},
+                {"role": "assistant", "content": "I will inspect the project first."},
+                {"role": "user", "content": "Make the game playable and verify it."},
+            ],
+        })
+        result = agent.compact(keep_recent_turns=1, max_summary_tokens=512)
+        agent.flush_events()
+
+    assert result["compacted"] is True
+    assert "context_compaction_summary_started" in [event.type for event in events]
+    assert "context_compaction_fallback" in [event.type for event in events]
+    assert "context_compaction_completed" in [event.type for event in events]
+    assert agent.summary is not None
+    assert agent.summary["summary_source"] == "deterministic_fallback"
+    assert "Fix the Tetris controls" in agent.summary["goal"]
+    assert agent.context_warning is not None
+
+
+
+def test_agent_context_preflight_includes_tool_call_budget_and_schemas(tmp_path):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            captured.update(json.loads(request.content))
+            return httpx.Response(200, json={
+                "prompt_tokens": 100, "max_output_tokens": 2048,
+                "context_window": 8192, "remaining_tokens": 6000, "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    @tool
+    def inspect_file(path: str) -> str:
+        return path
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(
+            tools=[inspect_file], max_output_tokens=512,
+            max_tool_call_tokens=2048, reasoning_effort="medium",
+            compaction_enabled=False,
+        )
+        check = client.context.check(agent.messages, **agent._context_check_kwargs())
+
+    assert captured["max_tool_call_tokens"] == 2048
+    assert captured["reasoning_effort"] == "medium"
+    assert captured["tools"][0]["function"]["name"] == "inspect_file"
+    assert captured["tool_choice"] == "auto"
+    assert check.fits is True
+
+
+def test_create_runtime_context_seeds_full_transcript_and_clears_pending(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/runtime/contexts"):
+            calls.append(json.loads(request.content))
+            return httpx.Response(200, json={"context_id": "ctx-main"})
+        return httpx.Response(200, json={})
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(instructions="Main instructions.")
+        agent._pending_context_messages = [{"role": "user", "content": "pending"}]
+        context = agent.create_runtime_context()
+
+    assert context.id == "ctx-main"
+    assert calls[0]["messages"][0]["content"] == "Main instructions."
+    assert agent._pending_context_messages == []
+
+
+@pytest.mark.asyncio
+async def test_async_context_check_kwargs_include_tools_and_token_budget(tmp_path):
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            captured.update(json.loads(request.content))
+            return httpx.Response(200, json={
+                "prompt_tokens": 100, "max_output_tokens": 2048,
+                "context_window": 8192, "remaining_tokens": 6000, "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    @tool
+    def inspect_file(path: str) -> str:
+        return path
+
+    async with AsyncInferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(
+            tools=[inspect_file], max_output_tokens=512,
+            max_tool_call_tokens=2048, reasoning_effort="high",
+            compaction_enabled=False,
+        )
+        check = await client.context.check(
+            agent.messages, **agent._context_check_kwargs()
+        )
+    assert captured["max_tool_call_tokens"] == 2048
+    assert captured["reasoning_effort"] == "high"
+    assert captured["tools"][0]["function"]["name"] == "inspect_file"
+    assert check.fits is True
+
+
+
+def test_run_subagent_snapshots_and_restores_parent_runtime_context(tmp_path):
+    captured = []
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/runtime/contexts"):
+            context_id = "ctx-main" if not any(item[0] == "create" for item in calls) else "ctx-child"
+            calls.append(("create", context_id, json.loads(request.content)))
+            return httpx.Response(200, json={"context_id": context_id})
+        if path.endswith("/runtime/contexts/ctx-main/suspend"):
+            calls.append(("suspend-main",))
+            return httpx.Response(200, json={
+                "context_id": "ctx-main", "status": "suspended",
+                "snapshot_available": True, "snapshot_bytes": 4096,
+                "snapshot_bytes_in_use": 4096,
+            })
+        if path.endswith("/runtime/contexts/ctx-main/resume"):
+            calls.append(("resume-main",))
+            return httpx.Response(200, json={
+                "restored": True, "reconstructed": False,
+                "context": {"context_id": "ctx-main", "status": "active"},
+            })
+        if path.endswith("/runtime/contexts/ctx-child") and request.method == "GET":
+            return httpx.Response(200, json={
+                "context_id": "ctx-child", "status": "active",
+                "snapshot_available": False,
+            })
+        if path.endswith("/runtime/contexts/ctx-child") and request.method == "DELETE":
+            return httpx.Response(200, json={"released": True})
+        if path.endswith("/context/inspect"):
+            body = json.loads(request.content)
+            captured.append(body)
+            return httpx.Response(200, json={
+                "prompt_tokens": 64,
+                "max_output_tokens": body.get("max_tool_call_tokens", 512),
+                "context_window": body.get("context_limit", 8192),
+                "remaining_tokens": 7000,
+                "fits": True,
+            })
+        if path.endswith("/chat/completions"):
+            assert request.headers.get("X-ARC-Context-ID") == "ctx-child"
+            return httpx.Response(200, json={
+                "id": "subagent-response",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "review complete"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 64, "completion_tokens": 24, "total_tokens": 88},
+            })
+        return httpx.Response(200, json={})
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        events = []
+        main = client.agent(
+            instructions="Main instructions.",
+            max_output_tokens=1024,
+            max_tool_call_tokens=3072,
+            context_limit=16_384,
+            subagent_context_limit=8192,
+            subagent_max_tool_call_tokens=1024,
+            compaction_enabled=True,
+            event_callback=events.append,
+        )
+        main_context = main.create_runtime_context()
+        report = main.run_subagent("Inspect the context transition.", instructions="Child instructions.")
+        main.flush_events()
+
+    assert report["findings"] == "review complete"
+    assert report["runtime_handoff"]["parent_suspend"]["snapshot_available"] is True
+    assert report["runtime_handoff"]["parent_suspend"]["snapshot_bytes"] == 4096
+    assert report["runtime_handoff"]["parent_resume"]["restored"] is True
+    assert report["runtime_handoff"]["parent_resume"]["reconstructed"] is False
+    assert report["runtime_handoff"]["child_release"]["released"] is True
+    assert any(item[0] == "suspend-main" for item in calls)
+    assert any(item[0] == "resume-main" for item in calls)
+    assert captured[0]["max_tool_call_tokens"] == 1024
+    assert captured[0]["context_limit"] == 8192
+    assert any(event.type == "subagent_parent_context_suspended" for event in events)
+    assert any(event.type == "subagent_parent_context_resumed" for event in events)
+    assert main.runtime_context.id == main_context.id
+
+
+
+def test_agent_preflight_uses_per_turn_tool_and_reasoning_overrides(tmp_path):
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            captured.update(json.loads(request.content))
+            return httpx.Response(200, json={
+                "prompt_tokens": 64,
+                "max_output_tokens": 2304,
+                "context_window": 8192,
+                "remaining_tokens": 5800,
+                "fits": True,
+            })
+        return httpx.Response(200, json={})
+
+    @tool
+    def inspect_file(path: str) -> str:
+        return path
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(
+            tools=[inspect_file],
+            max_output_tokens=512,
+            max_tool_call_tokens=1024,
+            reasoning_effort="low",
+            compaction_enabled=True,
+        )
+        agent._preflight_context({
+            "max_output_tokens": 768,
+            "max_tool_call_tokens": 2048,
+            "context_limit": 8192,
+            "reasoning_effort": "high",
+        })
+
+    assert captured["max_output_tokens"] == 768
+    assert captured["max_tool_call_tokens"] == 2048
+    assert captured["reasoning_effort"] == "high"
+    assert captured["tools"][0]["function"]["name"] == "inspect_file"
+
+
+def test_agent_reset_releases_the_retained_runtime_context(tmp_path):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/runtime/contexts"):
+            return httpx.Response(200, json={"context_id": "ctx-reset"})
+        if request.method == "DELETE" and request.url.path.endswith("/runtime/contexts/ctx-reset"):
+            calls.append("released")
+            return httpx.Response(200, json={"released": True})
+        return httpx.Response(200, json={"status": "active"})
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(instructions="Keep the task safe.")
+        agent.create_runtime_context()
+        agent.reset()
+
+    assert calls == ["released"]
+    assert agent.runtime_context is None
+    assert agent.messages == [{"role": "system", "content": "Keep the task safe."}]
