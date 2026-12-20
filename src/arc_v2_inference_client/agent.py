@@ -727,12 +727,19 @@ class Agent:
                 if getattr(exc, "status_code", None) not in {404, 405}:
                     raise
                 child_context = None
-            result = child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
             try:
-                report = json.loads(result.text)
-            except (ValueError, TypeError):
-                report = {"task": prompt, "findings": result.text,
-                          "limitations": ["Subagent did not return valid JSON."]}
+                result = child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
+                try:
+                    report = json.loads(result.text)
+                except (ValueError, TypeError):
+                    report = {"task": prompt, "findings": result.text,
+                              "limitations": ["Subagent did not return valid JSON."]}
+            except Exception as exc:
+                report = {
+                    "task": prompt, "findings": "",
+                    "unresolved_questions": ["The delegated task did not complete."],
+                    "limitations": [f"Subagent failed: {type(exc).__name__}: {exc}"],
+                }
             normalized_report = _subagent_report(report, prompt)
             report_message = {
                 "role": "user",
@@ -755,7 +762,21 @@ class Agent:
                 except Exception:
                     pass
             if parent_context is not None and parent_suspended:
-                parent_context.resume()
+                try:
+                    parent_context.resume()
+                except Exception as exc:
+                    self.runtime_context = None
+                    try:
+                        rebuilt = self.client.contexts.create(
+                            self._messages, client_id=self.client_id, session_id=self.session_id
+                        )
+                        self.attach_runtime_context(rebuilt)
+                        self._pending_context_messages.clear()
+                    except Exception as rebuild_error:
+                        self.context_warning = (
+                            f"Parent Runtime context could not resume or rebuild: "
+                            f"{type(exc).__name__}; {type(rebuild_error).__name__}"
+                        )
 
     def _preflight_context(self) -> bool:
         """Inspect the prospective transcript and compact before it exceeds the budget."""
@@ -1415,12 +1436,19 @@ class AsyncAgent:
                 if getattr(exc, "status_code", None) not in {404, 405}:
                     raise
                 child_context = None
-            result = await child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
             try:
-                report = json.loads(result.text)
-            except (ValueError, TypeError):
-                report = {"task": prompt, "findings": result.text,
-                          "limitations": ["Subagent did not return valid JSON."]}
+                result = await child.run("Complete this delegated task. Return a JSON object with task, findings, decisions, artifacts, unresolved_questions, confidence and limitations.\\n\\n" + prompt, **kwargs)
+                try:
+                    report = json.loads(result.text)
+                except (ValueError, TypeError):
+                    report = {"task": prompt, "findings": result.text,
+                              "limitations": ["Subagent did not return valid JSON."]}
+            except Exception as exc:
+                report = {
+                    "task": prompt, "findings": "",
+                    "unresolved_questions": ["The delegated task did not complete."],
+                    "limitations": [f"Subagent failed: {type(exc).__name__}: {exc}"],
+                }
             normalized_report = _subagent_report(report, prompt)
             report_message = {
                 "role": "user",
@@ -1443,7 +1471,21 @@ class AsyncAgent:
                 except Exception:
                     pass
             if parent_context is not None and parent_suspended:
-                await parent_context.resume()
+                try:
+                    await parent_context.resume()
+                except Exception as exc:
+                    self.runtime_context = None
+                    try:
+                        rebuilt = await self.client.contexts.create(
+                            self._messages, client_id=self.client_id, session_id=self.session_id
+                        )
+                        self.attach_runtime_context(rebuilt)
+                        self._pending_context_messages.clear()
+                    except Exception as rebuild_error:
+                        self.context_warning = (
+                            f"Parent Runtime context could not resume or rebuild: "
+                            f"{type(exc).__name__}; {type(rebuild_error).__name__}"
+                        )
 
     async def _preflight_context(self) -> bool:
         """Async context preflight; returns True when the retained context was reseeded."""
