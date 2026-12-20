@@ -15,6 +15,14 @@ from .errors import (
     MemoryAPIError,
 )
 from .memory import AsyncMemoryClient, MemoryClient
+from .files import AsyncFileResource, FileResource, FileResult
+from .notes import AgentNotes, Note
+from .sessions import AsyncSessionStore, SessionRecord, SessionStore
+from .runtime_resources import (
+    AsyncRuntimeContext, AsyncRuntimeContextResource, AsyncRuntimeEventResource,
+    RuntimeContext, RuntimeContextResource, RuntimeEvent, RuntimeEventResource,
+)
+from .python_tools import PythonToolExecution, PythonToolExecutor, PythonToolProgram, ToolCallAudit
 from .tools import Tool, tool
 from .types import (
     AgentEvent,
@@ -33,7 +41,7 @@ from .types import (
 
 Client = InferenceClient
 AsyncClient = AsyncInferenceClient
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 __all__ = [
     "Agent",
@@ -41,7 +49,14 @@ __all__ = [
     "AgentLoopError",
     "AgentResult",
     "AgentTrace",
+    "AgentNotes",
+    "Note",
     "AsyncMemoryClient",
+    "AsyncFileResource",
+    "AsyncRuntimeContext",
+    "AsyncRuntimeContextResource",
+    "AsyncRuntimeEventResource",
+    "AsyncSessionStore",
     "AsyncAgent",
     "AsyncClient",
     "AsyncInferenceClient",
@@ -51,6 +66,8 @@ __all__ = [
     "Client",
     "ClientConfig",
     "EmbeddingResponse",
+    "FileResource",
+    "FileResult",
     "InferenceAPIError",
     "InferenceConnectionError",
     "InferenceClient",
@@ -61,6 +78,16 @@ __all__ = [
     "MemoryAPIError",
     "MemoryClient",
     "ModelInfo",
+    "PythonToolExecution",
+    "PythonToolExecutor",
+    "PythonToolProgram",
+    "RuntimeContext",
+    "RuntimeContextResource",
+    "RuntimeEvent",
+    "RuntimeEventResource",
+    "SessionRecord",
+    "SessionStore",
+    "ToolCallAudit",
     "StreamEvent",
     "TokenizeResponse",
     "TokenizedInput",
