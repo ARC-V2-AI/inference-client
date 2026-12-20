@@ -324,20 +324,25 @@ _MAX_RETAINED_TOOL_ARGUMENT_CHARS = 8_000
 
 
 def _archive_large_argument_values(value: Any, archive_blob: Any) -> Any:
-    """Replace oversized tool arguments in retained history with durable references."""
+    """Compact oversized arguments only in retained history, never in the live tool call."""
     if isinstance(value, str):
         if len(value) <= _MAX_RETAINED_TOOL_ARGUMENT_CHARS:
             return value
-        reference = archive_blob(value.encode("utf-8"), suffix=".txt")
-        uri = reference.get("uri", "session asset")
+        try:
+            reference = archive_blob(value.encode("utf-8"), suffix=".txt")
+            uri = str(reference.get("uri", "session asset"))
+        except Exception:
+            uri = "session archive unavailable"
         return (
-            f"[ARC archived {len(value)} characters to {uri}; "
-            "the original value was passed to the tool. Use read_file on the resulting "
-            "workspace file instead of asking the model to reproduce this payload.]"
+            f"[ARC compacted an already-dispatched {len(value)}-character tool argument; "
+            f"original: {uri}. Do not reproduce or replay this payload. "
+            "Use the tool result and, when applicable, read_file on its returned workspace path.]"
         )
     if isinstance(value, Mapping):
-        return {str(key): _archive_large_argument_values(item, archive_blob)
-                for key, item in value.items()}
+        return {
+            str(key): _archive_large_argument_values(item, archive_blob)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
         return [_archive_large_argument_values(item, archive_blob) for item in value]
     if isinstance(value, tuple):
