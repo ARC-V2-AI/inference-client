@@ -629,7 +629,6 @@ class Agent:
                      tools: Iterable[Any] = (), **kwargs: Any) -> dict[str, Any]:
         # Persist the main logical state before switching active inference work.
         self.save()
-        await self.save()
         parent_context = self.runtime_context
         parent_suspended = False
         if parent_context is not None:
@@ -1317,7 +1316,6 @@ class AsyncAgent:
     async def run_subagent(self, prompt: str, *, instructions: str | None = None,
                            tools: Iterable[Any] = (), **kwargs: Any) -> dict[str, Any]:
         # Persist the main logical state before switching active inference work.
-        self.save()
         await self.save()
         parent_context = self.runtime_context
         parent_suspended = False
