@@ -16,6 +16,7 @@ The client provides stateless chat/completion requests, streaming, token/context
 - [Agents, Notes and Memory](#agents-notes-and-memory)
 - [Persistent sessions](#persistent-sessions)
 - [Files and Python tool programs](#files-and-python-tool-programs)
+- [OS sandbox and process management](#os-sandbox-and-process-management)
 - [Runtime contexts and events](#runtime-contexts-and-events)
 - [Streaming](#streaming)
 - [Embeddings](#embeddings)
@@ -149,6 +150,37 @@ Runtime validates the complete program, then a restricted Client AST interpreter
 executes only explicitly registered tools. It never uses Python `exec` or
 `eval`. See [Files and Tool Programs](docs/FILES_AND_TOOL_PROGRAMS.md).
 
+## OS sandbox and process management
+
+On Linux, the SDK exposes a per-workspace OS sandbox backed by bubblewrap
+(`bwrap`) and `prlimit`. It mounts the project workspace read/write, exposes
+the system runtime read-only, isolates user/PID/IPC/UTS/network namespaces,
+drops capabilities, and applies CPU, address-space, file-size, process-count,
+open-file, wall-time and output limits. Network access is disabled.
+
+```python
+with InferenceClient() as client:
+    with client.sandbox("./workspace") as sandbox:
+        result = sandbox.run(["/usr/bin/python3", "-m", "compileall", "."], timeout_s=30)
+        if not result.ok:
+            raise RuntimeError(result.stderr or result.stdout)
+
+        server = sandbox.start_process(
+            [".venv/bin/python", "-m", "http.server", "8000"]
+        )
+        print(sandbox.process_status(server.process_id))
+        print(sandbox.process_output(server.process_id))
+        sandbox.stop_process(server.process_id)
+```
+
+The sandbox fails closed: if `bwrap` or `prlimit` is missing, or namespace
+creation is denied by the host, it raises `SandboxUnavailableError` instead
+of executing the command directly on the host. This first backend is Linux-only
+and network-disabled; network-enabled dependency installation requires a
+separate container backend and is not silently allowed by this implementation.
+The sandbox is an OS isolation boundary, not a substitute for reviewing code
+before executing it.
+
 ## Runtime contexts and events
 
 ```python
@@ -254,6 +286,7 @@ not load `.env` files automatically.
 | `client.completions.create(...)` | `POST /v1/completions` | Text completion |
 | `client.embeddings.create(...)` | `POST /v1/embeddings` | Embeddings |
 | `client.files.read(path)` | `POST /v1/content/process` or multimodal chat | Automatic file ingestion |
+| `client.sandbox(workspace)` | Linux bubblewrap + prlimit | Isolated command and process execution |
 | `client.sessions.*` | Local SQLite | Durable transcript sessions |
 | `client.contexts.create(...)` | `POST /v1/runtime/contexts` | Retained Runtime context |
 | `client.events.stream(request_id)` | `GET /v1/runtime/events` | ARC lifecycle progress |
