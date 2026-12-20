@@ -350,6 +350,11 @@ class Agent:
             "summary": copy.deepcopy(self.summary),
             "archived_transcripts": copy.deepcopy(self.archived_transcripts),
             "task_state": copy.deepcopy(self.task_state),
+            "runtime_context": ({
+                "context_id": self.runtime_context.id,
+                "client_id": self.runtime_context.client_id,
+                "session_id": self.runtime_context.session_id,
+            } if self.runtime_context is not None else None),
         }
 
     def restore_state(self, state: Mapping[str, Any]) -> None:
@@ -374,6 +379,10 @@ class Agent:
         self.summary = copy.deepcopy(state.get("summary"))
         self.archived_transcripts = copy.deepcopy(state.get("archived_transcripts", []))
         self.task_state = copy.deepcopy(state.get("task_state", {}))
+        # Runtime contexts are process-local accelerators; a reopened transcript
+        # must remain usable statelessly until a fresh compatible context is attached.
+        self.runtime_context = None
+        self.client_id = f"client-{uuid.uuid4().hex}"
         self.last_result = None
 
     def save(self, session_id: str | None = None, *, title: str | None = None):
@@ -390,6 +399,17 @@ class Agent:
     def attach_runtime_context(self, context: Any) -> None:
         self.runtime_context = context
         self.client_id = context.client_id
+
+    def create_runtime_context(self):
+        """Create a retained Runtime context seeded from the current Agent transcript."""
+        self._ensure_memory_context()
+        if self.runtime_context is not None and not self.runtime_context.released:
+            return self.runtime_context
+        context = self.client.contexts.create(
+            self._messages, client_id=self.client_id, session_id=self.session_id
+        )
+        self.attach_runtime_context(context)
+        return context
 
     def _ensure_memory_context(self) -> None:
         if not self.memory_enabled or self._memory_initialized:
@@ -426,7 +446,22 @@ class Agent:
                 self.memory_warning = f"ARC Memory retrieval unavailable for this turn: {exc}"
         return "\\n\\n".join(blocks)
 
-    def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
+    def _archive_tool_messages(self, messages: list[dict[str, Any]], *, max_chars: int = 12000) -> list[dict[str, Any]]:
+        archived: list[dict[str, Any]] = []
+        for message in messages:
+            value = message.get("content")
+            if isinstance(value, str) and len(value) > max_chars:
+                reference = self.session_store.archive_blob(value.encode("utf-8"), suffix=".txt")
+                preview = value[:max_chars]
+                message = dict(message)
+                message["content"] = json.dumps({
+                    "archived": True, "preview": preview,
+                    "original_characters": len(value), "reference": reference,
+                }, ensure_ascii=False)
+            archived.append(message)
+        return archived
+
+    def compact(self, summary: Mapping[str, Any] | None =, *, keep_recent_turns: int = 4,
                 max_summary_tokens: int = 512) -> dict[str, Any]:
         if keep_recent_turns < 1:
             raise ValueError("keep_recent_turns must be at least 1")
@@ -558,6 +593,7 @@ class Agent:
                 response.tool_calls, self.tools, error_mode=self.tool_error_mode,
                 trace=trace_events, include_trace=trace, iteration=iteration,
             )
+            tool_messages = self._archive_tool_messages(tool_messages)
             self._messages.extend(tool_messages)
             pending_delta = tool_messages
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
@@ -572,7 +608,7 @@ class Agent:
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
-        trace_events = _TraceEvents(trace, self.trace_callback)
+        trace_events = _TraceEvents(trace, self.event_callback)
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
@@ -744,7 +780,12 @@ class AsyncAgent:
                 "session_id": self.session_id, "notes": self.notes.serialize(),
                 "summary": copy.deepcopy(self.summary),
                 "archived_transcripts": copy.deepcopy(self.archived_transcripts),
-                "task_state": copy.deepcopy(self.task_state)}
+                "task_state": copy.deepcopy(self.task_state),
+                "runtime_context": ({
+                    "context_id": self.runtime_context.id,
+                    "client_id": self.runtime_context.client_id,
+                    "session_id": self.runtime_context.session_id,
+                } if self.runtime_context is not None else None)}
 
     def restore_state(self, state: Mapping[str, Any]) -> None:
         version = int(state.get("schema_version", 1))
@@ -768,6 +809,10 @@ class AsyncAgent:
         self.summary = copy.deepcopy(state.get("summary"))
         self.archived_transcripts = copy.deepcopy(state.get("archived_transcripts", []))
         self.task_state = copy.deepcopy(state.get("task_state", {}))
+        # Runtime contexts are process-local accelerators; a reopened transcript
+        # must remain usable statelessly until a fresh compatible context is attached.
+        self.runtime_context = None
+        self.client_id = f"client-{uuid.uuid4().hex}"
         self.last_result = None
 
     async def save(self, session_id: str | None = None, *, title: str | None = None):
@@ -784,6 +829,17 @@ class AsyncAgent:
     def attach_runtime_context(self, context: Any) -> None:
         self.runtime_context = context
         self.client_id = context.client_id
+
+    async def create_runtime_context(self):
+        """Create a retained Runtime context seeded from the current Agent transcript."""
+        await self._ensure_memory_context()
+        if self.runtime_context is not None and not self.runtime_context.released:
+            return self.runtime_context
+        context = await self.client.contexts.create(
+            self._messages, client_id=self.client_id, session_id=self.session_id
+        )
+        self.attach_runtime_context(context)
+        return context
 
     async def _ensure_memory_context(self) -> None:
         if not self.memory_enabled or self._memory_initialized:
@@ -820,7 +876,23 @@ class AsyncAgent:
                 self.memory_warning = f"ARC Memory retrieval unavailable for this turn: {exc}"
         return "\\n\\n".join(blocks)
 
-    async def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
+    async def _archive_tool_messages(self, messages: list[dict[str, Any]], *, max_chars: int = 12000) -> list[dict[str, Any]]:
+        archived: list[dict[str, Any]] = []
+        for message in messages:
+            value = message.get("content")
+            if isinstance(value, str) and len(value) > max_chars:
+                reference = await asyncio.to_thread(
+                    self.session_store.sync_store.archive_blob, value.encode("utf-8"), suffix=".txt"
+                )
+                message = dict(message)
+                message["content"] = json.dumps({
+                    "archived": True, "preview": value[:max_chars],
+                    "original_characters": len(value), "reference": reference,
+                }, ensure_ascii=False)
+            archived.append(message)
+        return archived
+
+    async def compact(self, summary: Mapping[str, Any] | None =, *, keep_recent_turns: int = 4,
                       max_summary_tokens: int = 512) -> dict[str, Any]:
         if keep_recent_turns < 1:
             raise ValueError("keep_recent_turns must be at least 1")
@@ -908,7 +980,7 @@ class AsyncAgent:
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
         tool_definitions = [spec.definition() for spec in self.tools.values()]
-        trace_events = _TraceEvents(trace, self.trace_callback)
+        trace_events = _TraceEvents(trace, self.event_callback)
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
@@ -971,6 +1043,8 @@ class AsyncAgent:
                     "role": "tool", "tool_call_id": call.id,
                     "name": call.name, "content": content,
                 }
+                archived_messages = await self._archive_tool_messages([tool_message])
+                tool_message = archived_messages[0]
                 self._messages.append(tool_message)
                 pending_delta.append(tool_message)
                 if trace:
@@ -995,7 +1069,7 @@ class AsyncAgent:
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
-        trace_events = _TraceEvents(trace, self.trace_callback)
+        trace_events = _TraceEvents(trace, self.event_callback)
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
