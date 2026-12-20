@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -208,12 +209,18 @@ class SessionStore:
         if not isinstance(data, bytes):
             raise TypeError("asset data must be bytes")
         digest = hashlib.sha256(data).hexdigest()
-        safe_suffix = suffix if suffix.startswith(".") and len(suffix) <= 16 else ".bin"
+        safe_suffix = (
+            suffix if isinstance(suffix, str) and re.fullmatch(r"\\.[A-Za-z0-9]{1,10}", suffix)
+            else ".bin"
+        )
         path = self.assets_dir / f"{digest}{safe_suffix}"
         if not path.exists():
-            temporary = path.with_suffix(path.suffix + ".tmp")
-            temporary.write_bytes(data)
-            os.replace(temporary, path)
+            temporary = self.assets_dir / f".{digest}.{uuid.uuid4().hex}.tmp"
+            try:
+                temporary.write_bytes(data)
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
         return {"sha256": digest, "size_bytes": len(data),
                 "uri": str(path.relative_to(self.path.parent))}
 
