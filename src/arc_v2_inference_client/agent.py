@@ -71,6 +71,23 @@ def flush_agent_events() -> None:
     _EVENT_QUEUE.join()
 
 
+def _public_event(event: AgentEvent) -> AgentEvent:
+    """Remove prompt/tool payloads from ordinary UI progress callbacks."""
+    data = dict(event.data)
+    if "prompt" in data:
+        prompt = data.pop("prompt")
+        data["message_characters"] = len(prompt) if isinstance(prompt, str) else None
+    if event.type == "model_response":
+        data.pop("text", None)
+        data.pop("reasoning", None)
+    if event.type == "tool_call_started":
+        data.pop("arguments", None)
+    if event.type == "tool_call_completed":
+        data.pop("result", None)
+        data["has_error"] = bool(data.pop("error", None))
+    return AgentEvent(event.type, data)
+
+
 class _TraceEvents(list[AgentEvent]):
     def __init__(self, enabled: bool, callback: Any = None) -> None:
         super().__init__()
@@ -82,7 +99,7 @@ class _TraceEvents(list[AgentEvent]):
             super().append(event)
         if self.callback is not None:
             try:
-                self.callback(event)
+                self.callback(_public_event(event))
             except Exception:
                 # UI callbacks are observational and must not break inference.
                 pass
