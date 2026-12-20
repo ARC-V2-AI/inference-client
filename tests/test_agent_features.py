@@ -712,12 +712,12 @@ def test_run_subagent_snapshots_and_restores_parent_runtime_context(tmp_path):
                 "restored": True, "reconstructed": False,
                 "context": {"context_id": "ctx-main", "status": "active"},
             })
-        if path.endswith("/runtime/contexts/ctx-child"):
+        if path.endswith("/runtime/contexts/ctx-child") and request.method == "GET":
             return httpx.Response(200, json={
                 "context_id": "ctx-child", "status": "active",
                 "snapshot_available": False,
             })
-        if path.endswith("/runtime/contexts/ctx-child"):
+        if path.endswith("/runtime/contexts/ctx-child") and request.method == "DELETE":
             return httpx.Response(200, json={"released": True})
         if path.endswith("/context/inspect"):
             body = json.loads(request.content)
