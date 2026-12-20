@@ -365,25 +365,32 @@ class PythonToolExecutor:
         self.max_steps = max_steps
         self.max_iterations = max_iterations
         self.timeout_s = timeout_s
+        self.last_calls: tuple[ToolCallAudit, ...] = ()
+        self.last_validation: dict[str, Any] | None = None
 
     def validate(self, program: PythonToolProgram | str) -> dict[str, Any]:
         source = program.source if isinstance(program, PythonToolProgram) else str(program)
         schemas = {name: spec.parameters for name, spec in self.tools.items()}
-        return self.client.request(
+        result = self.client.request(
             "POST", "runtime/tool-code/validate",
             json_body={"source": source, "tools": schemas,
                        "max_iterations": self.max_iterations, "repair_missing_imports": True},
         )
+        self.last_validation = result
+        self.last_calls = ()
+        return result
 
     def execute(self, program: PythonToolProgram | str, *, cancellation: Any = None) -> PythonToolExecution:
         source = program.source if isinstance(program, PythonToolProgram) else str(program)
         validation = self.validate(source)
+        self.last_validation = validation
+        self.last_calls = ()
         if not validation.get("valid"):
             raise ToolExecutionError(f"Runtime rejected Python tool program: {validation.get('diagnostics', [])}")
         started = time.perf_counter()
+        interpreter = _Interpreter(self.tools, max_steps=self.max_steps,
+            max_iterations=self.max_iterations, timeout_s=self.timeout_s)
         async def run():
-            interpreter = _Interpreter(self.tools, max_steps=self.max_steps,
-                max_iterations=self.max_iterations, timeout_s=self.timeout_s)
             task = asyncio.create_task(interpreter.run(validation.get("source", source)))
             if cancellation is None:
                 result = await task
@@ -409,7 +416,12 @@ class PythonToolExecutor:
             pass
         else:
             raise ToolExecutionError("execute() cannot run inside an event loop; use aexecute()")
-        result, calls = asyncio.run(run())
+        try:
+            result, calls = asyncio.run(run())
+        except Exception:
+            self.last_calls = tuple(interpreter.calls)
+            raise
+        self.last_calls = calls
         return PythonToolExecution(result, calls, validation, (time.perf_counter()-started)*1000)
 
     async def aexecute(self, program: PythonToolProgram | str, *, cancellation: Any = None) -> PythonToolExecution:
@@ -444,8 +456,12 @@ class PythonToolExecutor:
                     task.cancel()
                     raise ToolExecutionError("Python tool program timed out")
                 result = task.result()
+        except Exception:
+            self.last_calls = tuple(interpreter.calls)
+            raise
         finally:
             if not task.done():
                 task.cancel()
-        return PythonToolExecution(result, tuple(interpreter.calls), validation,
+        self.last_calls = tuple(interpreter.calls)
+        return PythonToolExecution(result, self.last_calls, validation,
                                    (time.perf_counter()-started)*1000)
