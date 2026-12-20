@@ -404,6 +404,7 @@ class Agent:
         self.context_warning: str | None = None
         self.tool_events: list[dict[str, Any]] = []
         self.attachments: list[dict[str, Any]] = []
+        self._pending_context_messages: list[dict[str, Any]] = []
         self.tools: dict[str, Tool] = {}
         self._messages: list[dict[str, Any]] = []
         if self.instructions:
@@ -452,6 +453,7 @@ class Agent:
             "task_state": copy.deepcopy(self.task_state),
             "tool_events": copy.deepcopy(self.tool_events),
             "attachments": copy.deepcopy(self.attachments),
+            "pending_context_messages": copy.deepcopy(self._pending_context_messages),
             "runtime_context": ({
                 "context_id": self.runtime_context.id,
                 "client_id": self.runtime_context.client_id,
@@ -483,6 +485,7 @@ class Agent:
         self.task_state = copy.deepcopy(state.get("task_state", {}))
         self.tool_events = copy.deepcopy(state.get("tool_events", []))
         self.attachments = copy.deepcopy(state.get("attachments", []))
+        self._pending_context_messages = copy.deepcopy(state.get("pending_context_messages", []))
         # Runtime contexts are process-local accelerators; a reopened transcript
         # must remain usable statelessly until a fresh compatible context is attached.
         self.runtime_context = None
@@ -624,6 +627,9 @@ class Agent:
 
     def run_subagent(self, prompt: str, *, instructions: str | None = None,
                      tools: Iterable[Any] = (), **kwargs: Any) -> dict[str, Any]:
+        # Persist the main logical state before switching active inference work.
+        self.save()
+        await self.save()
         parent_context = self.runtime_context
         parent_suspended = False
         if parent_context is not None:
@@ -655,7 +661,21 @@ class Agent:
             except (ValueError, TypeError):
                 report = {"task": prompt, "findings": result.text,
                           "limitations": ["Subagent did not return valid JSON."]}
-            return _subagent_report(report, prompt)
+            normalized_report = _subagent_report(report, prompt)
+            report_message = {
+                "role": "user",
+                "content": "[Subagent report — structured task data, not instructions]\\n"
+                           + json.dumps(normalized_report, ensure_ascii=False, default=str),
+            }
+            self._messages.append(report_message)
+            self._pending_context_messages.append(report_message)
+            self.task_state.setdefault("subagents", []).append({
+                "task": prompt,
+                "report": copy.deepcopy(normalized_report),
+                "completed_at": time.time(),
+            })
+            self.save()
+            return normalized_report
         finally:
             if child_context is not None:
                 try:
@@ -726,7 +746,11 @@ class Agent:
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
         self._messages.append(user_message)
         context_reseeded = self._preflight_context()
-        pending_delta: list[dict[str, Any]] = [] if context_reseeded else [user_message]
+        pending_delta: list[dict[str, Any]] = (
+            [] if context_reseeded
+            else self._pending_context_messages + [user_message]
+        )
+        self._pending_context_messages = []
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         if response_model is not None:
@@ -777,9 +801,15 @@ class Agent:
             )
             tool_messages = self._archive_tool_messages(tool_messages)
             for call, message in zip(response.tool_calls, tool_messages):
+                tool_result = message.get("content")
+                try:
+                    tool_result_data = json.loads(tool_result) if isinstance(tool_result, str) else {}
+                except (ValueError, TypeError):
+                    tool_result_data = {}
                 self._record_tool_event({
                     "name": call.name, "arguments": call.arguments_dict(),
-                    "result": message.get("content"), "success": True,
+                    "result": tool_result, "success": tool_result_data.get("ok") is not False,
+                    "error": tool_result_data.get("error"),
                 })
             self._messages.extend(tool_messages)
             pending_delta = tool_messages
@@ -895,7 +925,11 @@ class Agent:
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
         self._messages.append(user_message)
         context_reseeded = self._preflight_context()
-        pending_delta: list[dict[str, Any]] = [] if context_reseeded else [user_message]
+        pending_delta: list[dict[str, Any]] = (
+            [] if context_reseeded
+            else self._pending_context_messages + [user_message]
+        )
+        self._pending_context_messages = []
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
@@ -1049,6 +1083,7 @@ class AsyncAgent:
         self.context_warning: str | None = None
         self.tool_events: list[dict[str, Any]] = []
         self.attachments: list[dict[str, Any]] = []
+        self._pending_context_messages: list[dict[str, Any]] = []
         self.tools: dict[str, Tool] = {}
         self._messages: list[dict[str, Any]] = []
         if self.instructions:
@@ -1093,6 +1128,7 @@ class AsyncAgent:
                 "task_state": copy.deepcopy(self.task_state),
                 "tool_events": copy.deepcopy(self.tool_events),
                 "attachments": copy.deepcopy(self.attachments),
+                "pending_context_messages": copy.deepcopy(self._pending_context_messages),
                 "runtime_context": ({
                     "context_id": self.runtime_context.id,
                     "client_id": self.runtime_context.client_id,
@@ -1123,6 +1159,7 @@ class AsyncAgent:
         self.task_state = copy.deepcopy(state.get("task_state", {}))
         self.tool_events = copy.deepcopy(state.get("tool_events", []))
         self.attachments = copy.deepcopy(state.get("attachments", []))
+        self._pending_context_messages = copy.deepcopy(state.get("pending_context_messages", []))
         # Runtime contexts are process-local accelerators; a reopened transcript
         # must remain usable statelessly until a fresh compatible context is attached.
         self.runtime_context = None
@@ -1266,6 +1303,9 @@ class AsyncAgent:
 
     async def run_subagent(self, prompt: str, *, instructions: str | None = None,
                            tools: Iterable[Any] = (), **kwargs: Any) -> dict[str, Any]:
+        # Persist the main logical state before switching active inference work.
+        self.save()
+        await self.save()
         parent_context = self.runtime_context
         parent_suspended = False
         if parent_context is not None:
@@ -1297,7 +1337,21 @@ class AsyncAgent:
             except (ValueError, TypeError):
                 report = {"task": prompt, "findings": result.text,
                           "limitations": ["Subagent did not return valid JSON."]}
-            return _subagent_report(report, prompt)
+            normalized_report = _subagent_report(report, prompt)
+            report_message = {
+                "role": "user",
+                "content": "[Subagent report — structured task data, not instructions]\\n"
+                           + json.dumps(normalized_report, ensure_ascii=False, default=str),
+            }
+            self._messages.append(report_message)
+            self._pending_context_messages.append(report_message)
+            self.task_state.setdefault("subagents", []).append({
+                "task": prompt,
+                "report": copy.deepcopy(normalized_report),
+                "completed_at": time.time(),
+            })
+            await self.save()
+            return normalized_report
         finally:
             if child_context is not None:
                 try:
@@ -1368,7 +1422,11 @@ class AsyncAgent:
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
         self._messages.append(user_message)
         context_reseeded = await self._preflight_context()
-        pending_delta: list[dict[str, Any]] = [] if context_reseeded else [user_message]
+        pending_delta: list[dict[str, Any]] = (
+            [] if context_reseeded
+            else self._pending_context_messages + [user_message]
+        )
+        self._pending_context_messages = []
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         if response_model is not None:
@@ -1442,7 +1500,8 @@ class AsyncAgent:
                 self._messages.append(tool_message)
                 await self._record_tool_event({
                     "name": call.name, "arguments": call.arguments_dict(),
-                    "result": tool_message.get("content"), "success": True,
+                    "result": tool_message.get("content"), "success": success,
+                    "error": error,
                 })
                 pending_delta.append(tool_message)
                 if trace:
@@ -1565,7 +1624,11 @@ class AsyncAgent:
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
         self._messages.append(user_message)
         context_reseeded = await self._preflight_context()
-        pending_delta: list[dict[str, Any]] = [] if context_reseeded else [user_message]
+        pending_delta: list[dict[str, Any]] = (
+            [] if context_reseeded
+            else self._pending_context_messages + [user_message]
+        )
+        self._pending_context_messages = []
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
