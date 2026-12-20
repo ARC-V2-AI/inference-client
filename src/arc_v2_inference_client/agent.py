@@ -75,7 +75,7 @@ def _runtime_event_data(event: Any) -> AgentEvent:
         key: value for key, value in dict(event.correlation or {}).items()
         if key in {"client_id", "session_id", "context_id", "parent_request_id"}
     })
-    return AgentEvent("runtime_" + event.type, data)
+    return AgentEvent("runtime_" + event.type, data, timestamp=event.timestamp or AgentEvent("runtime_event").timestamp)
 
 
 def _subscribe_runtime_events(client: Any, request_id: str, sink: Any) -> None:
@@ -158,7 +158,7 @@ def _public_event(event: AgentEvent) -> AgentEvent:
     if event.type == "tool_call_completed":
         data.pop("result", None)
         data["has_error"] = bool(data.pop("error", None))
-    return AgentEvent(event.type, data)
+    return AgentEvent(event.type, data, timestamp=event.timestamp)
 
 
 class _TraceEvents(list[AgentEvent]):
@@ -464,6 +464,7 @@ class Agent:
         self.runtime_context = runtime_context
         self.client_id = runtime_context.client_id if runtime_context is not None else f"client-{uuid.uuid4().hex}"
         self.summary: dict[str, Any] | None = None
+        self.summary_versions: list[dict[str, Any]] = []
         self.archived_transcripts: list[dict[str, Any]] = []
         self.task_state: dict[str, Any] = {}
         if not 0.5 <= compaction_threshold < 1.0:
@@ -522,6 +523,7 @@ class Agent:
             "schema_version": 1, "messages": self.messages, "title": self.title,
             "session_id": self.session_id, "notes": self.notes.serialize(),
             "summary": copy.deepcopy(self.summary),
+            "summary_versions": copy.deepcopy(self.summary_versions),
             "archived_transcripts": copy.deepcopy(self.archived_transcripts),
             "task_state": copy.deepcopy(self.task_state),
             "tool_events": copy.deepcopy(self.tool_events),
@@ -554,6 +556,7 @@ class Agent:
         self.title = str(state.get("title") or self.title or "New conversation")
         self.session_id = state.get("session_id") or self.session_id
         self.summary = copy.deepcopy(state.get("summary"))
+        self.summary_versions = copy.deepcopy(state.get("summary_versions", []))
         self.archived_transcripts = copy.deepcopy(state.get("archived_transcripts", []))
         self.task_state = copy.deepcopy(state.get("task_state", {}))
         self.tool_events = copy.deepcopy(state.get("tool_events", []))
@@ -691,6 +694,11 @@ class Agent:
         if check.fits is False:
             raise ValueError("protected context, summary and recent turns still exceed the Runtime context window")
         self.summary = validated
+        self.summary_versions.append({
+            "version": len(self.summary_versions) + 1,
+            "created_at": AgentEvent("summary_compaction").timestamp,
+            "summary": copy.deepcopy(validated),
+        })
         self._messages = candidate
         if self.session_id:
             self.save()
@@ -1176,6 +1184,7 @@ class AsyncAgent:
         self.runtime_context = runtime_context
         self.client_id = runtime_context.client_id if runtime_context is not None else f"client-{uuid.uuid4().hex}"
         self.summary: dict[str, Any] | None = None
+        self.summary_versions: list[dict[str, Any]] = []
         self.archived_transcripts: list[dict[str, Any]] = []
         self.task_state: dict[str, Any] = {}
         if not 0.5 <= compaction_threshold < 1.0:
@@ -1236,6 +1245,7 @@ class AsyncAgent:
         return {"schema_version": 1, "messages": self.messages, "title": self.title,
                 "session_id": self.session_id, "notes": self.notes.serialize(),
                 "summary": copy.deepcopy(self.summary),
+                "summary_versions": copy.deepcopy(self.summary_versions),
                 "archived_transcripts": copy.deepcopy(self.archived_transcripts),
                 "task_state": copy.deepcopy(self.task_state),
                 "tool_events": copy.deepcopy(self.tool_events),
@@ -1267,6 +1277,7 @@ class AsyncAgent:
         self.title = str(state.get("title") or self.title or "New conversation")
         self.session_id = state.get("session_id") or self.session_id
         self.summary = copy.deepcopy(state.get("summary"))
+        self.summary_versions = copy.deepcopy(state.get("summary_versions", []))
         self.archived_transcripts = copy.deepcopy(state.get("archived_transcripts", []))
         self.task_state = copy.deepcopy(state.get("task_state", {}))
         self.tool_events = copy.deepcopy(state.get("tool_events", []))
@@ -1406,6 +1417,11 @@ class AsyncAgent:
         if check.fits is False:
             raise ValueError("protected context, summary and recent turns still exceed the Runtime context window")
         self.summary = validated
+        self.summary_versions.append({
+            "version": len(self.summary_versions) + 1,
+            "created_at": AgentEvent("summary_compaction").timestamp,
+            "summary": copy.deepcopy(validated),
+        })
         self._messages = candidate
         if self.session_id:
             await self.save()
