@@ -88,14 +88,14 @@ def _audio_packet() -> dict:
         "provider": "piper",
         "voice": "piper_de_DE-test",
         "text": "Hallo ARC.",
-        "audio": base64.b64encode(b"\\x00\\x00\\x01\\x00").decode("ascii"),
+        "audio": base64.b64encode(bytes([0, 0, 1, 0])).decode("ascii"),
         "format": "pcm_s16le_mono",
     }
 
 
 def test_sync_audio_stream_yields_aligned_pcm_chunks():
     packet = _audio_packet()
-    body = json.dumps(packet) + "\\n"
+    body = json.dumps(packet) + chr(10)
 
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
@@ -114,7 +114,7 @@ def test_sync_audio_stream_yields_aligned_pcm_chunks():
         chunks = list(client.audio.stream("Hallo ARC", language="de"))
 
     assert len(chunks) == 1
-    assert chunks[0].audio == b"\\x00\\x00\\x01\\x00"
+    assert chunks[0].audio == bytes([0, 0, 1, 0])
     assert chunks[0].sample_rate == 22_050
     assert chunks[0].text == "Hallo ARC."
     assert chunks[0].sequence == 0
