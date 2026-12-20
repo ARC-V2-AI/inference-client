@@ -308,7 +308,7 @@ def test_agent_run_python_validates_executes_and_returns_structured_audit(tmp_pa
 
 
 def test_file_api_routes_images_through_runtime_multimodal_chat(tmp_path):
-    payload = b"\\x89PNG\\r\n\\x1a\nminimal-png"
+    payload = b"\x89PNG\r\n\x1a\nminimal-png"
     source = tmp_path / "diagram.png"
     source.write_bytes(payload)
     seen = []
