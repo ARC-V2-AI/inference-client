@@ -69,11 +69,29 @@ class FileResource:
             "filename": source.name, "mime_type": mime_type,
             "profile": profile, "compression_level": compression_level,
         }
+        binary_suffixes = {
+            ".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".odt", ".ods",
+            ".odp", ".zip", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+            ".bmp", ".tif", ".tiff", ".mp3", ".wav", ".flac", ".ogg",
+            ".m4a", ".aac", ".mp4", ".mov", ".mkv", ".webm", ".avi",
+        }
+        binary_mime_types = {
+            "application/pdf", "application/zip",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }
+        is_binary = (
+            source.suffix.casefold() in binary_suffixes
+            or mime_type in binary_mime_types
+            or mime_type.startswith(("image/", "audio/", "video/"))
+            or b"\\x00" in data
+        )
         try:
-            text = data.decode("utf-8-sig")
+            text = data.decode("utf-8-sig") if not is_binary else None
         except UnicodeDecodeError:
             text = None
-        if text is not None and not mime_type.startswith(("image/", "audio/", "video/")):
+        if text is not None:
             common.update({"content": text, "content_type": content_type})
         else:
             common["file_base64"] = base64.b64encode(data).decode("ascii")
@@ -117,11 +135,29 @@ class AsyncFileResource(FileResource):
             "filename": source.name, "mime_type": mime_type,
             "profile": profile, "compression_level": compression_level,
         }
+        binary_suffixes = {
+            ".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".odt", ".ods",
+            ".odp", ".zip", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+            ".bmp", ".tif", ".tiff", ".mp3", ".wav", ".flac", ".ogg",
+            ".m4a", ".aac", ".mp4", ".mov", ".mkv", ".webm", ".avi",
+        }
+        binary_mime_types = {
+            "application/pdf", "application/zip",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }
+        is_binary = (
+            source.suffix.casefold() in binary_suffixes
+            or mime_type in binary_mime_types
+            or mime_type.startswith(("image/", "audio/", "video/"))
+            or b"\\x00" in data
+        )
         try:
-            decoded = data.decode("utf-8-sig")
+            decoded = data.decode("utf-8-sig") if not is_binary else None
         except UnicodeDecodeError:
             decoded = None
-        if decoded is not None and not mime_type.startswith(("image/", "audio/", "video/")):
+        if decoded is not None:
             common.update({"content": decoded, "content_type": content_type})
         else:
             common["file_base64"] = base64.b64encode(data).decode("ascii")
