@@ -36,7 +36,7 @@ class SandboxConfigurationError(SandboxError):
 @dataclass(frozen=True, slots=True)
 class SandboxLimits:
     timeout_s: float = 30.0
-    cpu_seconds: int = 30
+    cpu_seconds: int = 180
     memory_bytes: int = 4 * 1024 * 1024 * 1024
     file_size_bytes: int = 128 * 1024 * 1024
     output_bytes: int = 1 * 1024 * 1024
