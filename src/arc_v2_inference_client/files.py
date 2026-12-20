@@ -144,7 +144,10 @@ class FileResource:
         size = source.stat().st_size
         if size > self.max_bytes:
             raise ValueError(f"file is {size} bytes; configured limit is {self.max_bytes} bytes")
-        data = source.read_bytes()
+        with source.open("rb") as stream:
+            data = stream.read(self.max_bytes + 1)
+        if len(data) > self.max_bytes:
+            raise ValueError(f"file exceeds the configured {self.max_bytes}-byte limit")
         mime_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
         media_kind = _media_kind(source, data, mime_type)
         if media_kind is not None:
@@ -226,7 +229,12 @@ class AsyncFileResource(FileResource):
         size = source.stat().st_size
         if size > self.max_bytes:
             raise ValueError(f"file is {size} bytes; configured limit is {self.max_bytes} bytes")
-        data = await asyncio.to_thread(source.read_bytes)
+        def _read_bounded() -> bytes:
+            with source.open("rb") as stream:
+                return stream.read(self.max_bytes + 1)
+        data = await asyncio.to_thread(_read_bounded)
+        if len(data) > self.max_bytes:
+            raise ValueError(f"file exceeds the configured {self.max_bytes}-byte limit")
         mime_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
         media_kind = _media_kind(source, data, mime_type)
         if media_kind is not None:
