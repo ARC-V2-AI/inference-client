@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+
+import httpx
+import pytest
+
+from arc_v2_inference_client import (
+    Agent,
+    AsyncInferenceClient,
+    AsyncSessionStore,
+    ClientConfig,
+    InferenceClient,
+    RuntimeEvent,
+    SessionStore,
+    tool,
+)
+from arc_v2_inference_client.notes import AgentNotes
+from arc_v2_inference_client.python_tools import _Interpreter
+from arc_v2_inference_client.tools import ensure_tool
+
+
+def _config(tmp_path):
+    return ClientConfig(
+        session_db_path=str(tmp_path / "sessions.sqlite3"),
+        file_max_bytes=1024 * 1024,
+    )
+
+
+def test_sqlite_session_store_persists_versioned_state_and_assets(tmp_path):
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    created = store.create(
+        {"messages": [{"role": "user", "content": "hello"}]},
+        title="Conversation",
+    )
+    assert created.state["schema_version"] == 1
+
+    saved = store.save(created.id, {
+        "schema_version": 1,
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "world"},
+        ],
+        "notes": {"notes": []},
+    })
+    reopened = SessionStore(tmp_path / "sessions.sqlite3")
+    assert reopened.open(created.id)["messages"][-1]["content"] == "world"
+    assert reopened.get(created.id).title == "Conversation"
+    assert reopened.search("world")[0].id == created.id
+
+    asset = reopened.archive_blob(b"binary asset", suffix=".bin")
+    assert reopened.read_blob(asset) == b"binary asset"
+    assert reopened.rename(created.id, "Renamed").title == "Renamed"
+    assert reopened.delete(created.id)
+    assert reopened.get(created.id) is None
+
+
+@pytest.mark.asyncio
+async def test_async_session_store_is_awaitable(tmp_path):
+    store = AsyncSessionStore(tmp_path / "async.sqlite3")
+    record = await store.create({"messages": []}, title="Async")
+    assert (await store.open(record.id))["messages"] == []
+    assert (await store.get(record.id)).title == "Async"
+    assert await store.delete(record.id)
+
+
+def test_notes_crud_search_and_deterministic_reminder():
+    notes = AgentNotes(reminder_interval=2)
+    item = notes.add("remember the API constraint", tags=["runtime"], priority=2)
+    assert notes.search("api", tags=["runtime"])[0].id == item.id
+    assert notes.reminder_due() is False
+    assert notes.reminder_due() is True
+    assert notes.update(item.id, content="updated constraint").content == "updated constraint"
+    assert notes.get(item.id).content == "updated constraint"
+    assert notes.clear(item.id) == 1
+    assert notes.search() == []
+
+
+def test_runtime_event_parses_runtime_event_hub_schema():
+    event = RuntimeEvent.from_dict({
+        "event_id": "req-1:4",
+        "request_id": "req-1",
+        "sequence": 4,
+        "event_type": "request_completed",
+        "timestamp": "2026-12-20T12:00:00+00:00",
+        "stage": "generation",
+        "status": "completed",
+        "message": "done",
+        "details": {"completion_tokens": 12},
+        "client_id": "client-1",
+        "session_id": "session-1",
+    })
+    assert event.type == "request_completed"
+    assert event.event_id == "req-1:4"
+    assert event.correlation == {"client_id": "client-1", "session_id": "session-1"}
+    assert event.details["completion_tokens"] == 12
+
+
+@pytest.mark.asyncio
+async def test_restricted_interpreter_runs_tools_and_allowlisted_math():
+    @tool
+    def multiply(x: int, y: int) -> int:
+        return x * y
+
+    interpreter = _Interpreter({"multiply": ensure_tool(multiply)})
+    result = await interpreter.run(
+        "import math\nbase = math.sqrt(81)\n"
+        "answer = tools.multiply(x=int(base), y=2)\nanswer"
+    )
+    assert result == 18
+    assert len(interpreter.calls) == 1
+    assert interpreter.calls[0].name == "multiply"
+    assert interpreter.calls[0].success is True
+
+
+@pytest.mark.asyncio
+async def test_restricted_interpreter_rejects_unregistered_tools_and_unsafe_calls():
+    interpreter = _Interpreter({})
+    with pytest.raises(Exception):
+        await interpreter.run("tools.delete_all()")
+    with pytest.raises(Exception):
+        await interpreter.run("open('/etc/passwd').read()")
+    with pytest.raises(Exception):
+        await interpreter.run("import os")
+
+
+def test_file_api_detects_binary_and_preserves_original(tmp_path):
+    payload = b"%PDF-1.4\x00test document"
+    source = tmp_path / "report.pdf"
+    source.write_bytes(payload)
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = json.loads(request.content)
+        assert base64.b64decode(body["file_base64"]) == payload
+        return httpx.Response(200, json={
+            "content": "Extracted PDF text",
+            "content_type": "text",
+            "detected_type": "pdf",
+            "source_sha256": hashlib.sha256(payload).hexdigest(),
+            "source_size_bytes": len(payload),
+            "supported": True,
+            "partial": False,
+            "warnings": [],
+            "modality_metadata": {"pages": 1},
+        })
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        result = client.files.read(source)
+    assert result.detected_kind == "pdf"
+    assert result.text == "Extracted PDF text"
+    assert result.request_id
+    assert seen[0].headers["X-ARC-Request-ID"] == result.request_id
+    assert source.read_bytes() == payload
+
+
+def test_runtime_context_uses_owner_headers_and_delta_messages(tmp_path):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/runtime/contexts"):
+            return httpx.Response(200, json={"context_id": "ctx-" + "a" * 32})
+        if request.url.path.endswith("/chat/completions"):
+            body = json.loads(request.content)
+            assert body["messages"] == [{"role": "user", "content": "continue"}]
+            return httpx.Response(200, json={
+                "id": "chat-1", "choices": [{"message": {"role": "assistant", "content": "ok"},
+                                                "finish_reason": "stop"}],
+                "usage": {},
+            })
+        return httpx.Response(200, json={"status": "ok"})
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        context = client.contexts.create(
+            [{"role": "system", "content": "trusted prompt"}],
+            client_id="client-test",
+            session_id="session-test",
+        )
+        result = context.chat([{"role": "user", "content": "continue"}])
+    chat_request = next(item for item in seen if item.url.path.endswith("/chat/completions"))
+    assert chat_request.headers["X-ARC-Client-ID"] == "client-test"
+    assert chat_request.headers["X-ARC-Context-ID"] == context.id
+    assert chat_request.headers["X-ARC-Session-ID"] == "session-test"
+    assert result.text == "ok"
+
+
+def test_agent_state_contains_notes_and_can_be_saved(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "chat-1",
+            "choices": [{"message": {"role": "assistant", "content": "hello"},
+                         "finish_reason": "stop"}],
+            "usage": {},
+        })
+
+    events = []
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = Agent(client, instructions="Be useful.", event_callback=events.append)
+        note = agent.notes.add("keep the request bounded")
+        result = agent.run("Hello")
+        state = agent.export_state()
+        assert state["schema_version"] == 1
+        assert state["notes"]["notes"][0]["id"] == note.id
+        assert result.text == "hello"
+        assert any(item.type == "user_message_submitted" for item in events)
+        assert any(item.type == "runtime_request_submitted" for item in events)
+        saved = agent.save(title="Persisted")
+        reopened = client.agent(instructions="Be useful.")
+        reopened.open_session(saved.id)
+        assert reopened.messages[-1]["content"] == "hello"
+        assert reopened.notes.get(note.id).content == "keep the request bounded"
+
+
+@pytest.mark.asyncio
+async def test_async_agent_constructor_and_file_resource_have_sync_parity(tmp_path):
+    payload = b"small async file"
+    source = tmp_path / "note.txt"
+    source.write_bytes(payload)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["content"] == payload.decode()
+        return httpx.Response(200, json={
+            "content": body["content"], "content_type": "text",
+            "detected_type": "text", "source_sha256": hashlib.sha256(payload).hexdigest(),
+            "source_size_bytes": len(payload), "supported": True, "partial": False,
+            "warnings": [], "modality_metadata": {},
+        })
+
+    async def runtime_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "id": "chat-1",
+            "choices": [{"message": {"role": "assistant", "content": "async"},
+                         "finish_reason": "stop"}],
+            "usage": {},
+        })
+
+    async with AsyncInferenceClient(
+        config=_config(tmp_path),
+        transport=httpx.MockTransport(runtime_handler),
+    ) as client:
+        agent = client.agent(instructions="Async agent", memory=False)
+        assert "notes" in agent.tools
+        result = await agent.run("hello")
+        assert result.text == "async"
+
+    # Isolated AsyncFileResource test uses the same client transport contract.
+    async with AsyncInferenceClient(
+        config=_config(tmp_path),
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        result = await client.files.read(source)
+    assert result.text == payload.decode()
+    assert result.request_id
