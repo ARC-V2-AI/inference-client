@@ -7,6 +7,20 @@ from dataclasses import dataclass
 from collections.abc import Mapping
 
 
+def _positive_int(env: Mapping[str, str], key: str, default: int, *, maximum: int | None = None) -> int:
+    raw = env.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{key} must be a positive integer, got {raw!r}") from exc
+    if value <= 0 or (maximum is not None and value > maximum):
+        bound = f" and <= {maximum}" if maximum is not None else ""
+        raise ValueError(f"{key} must be > 0{bound}")
+    return value
+
+
 def _positive_float(env: Mapping[str, str], key: str, default: float) -> float:
     raw = env.get(key)
     if raw is None or not raw.strip():
@@ -32,6 +46,8 @@ class ClientConfig:
       ARC_MEMORY_URL / ARC_MEMORY_BASE_URL
       ARC_MEMORY_API_TOKEN
       ARC_MEMORY_TIMEOUT
+      ARC_SESSION_DB_PATH
+      ARC_FILE_MAX_BYTES
     """
 
     runtime_url: str = "http://127.0.0.1:7842"
@@ -40,6 +56,8 @@ class ClientConfig:
     memory_url: str = "http://127.0.0.1:7843"
     memory_api_token: str | None = None
     memory_timeout: float = 10.0
+    session_db_path: str = "~/.arc/sessions.sqlite3"
+    file_max_bytes: int = 20 * 1024 * 1024
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "ClientConfig":
@@ -63,4 +81,7 @@ class ClientConfig:
             ),
             memory_api_token=values.get("ARC_MEMORY_API_TOKEN") or None,
             memory_timeout=_positive_float(values, "ARC_MEMORY_TIMEOUT", 10.0),
+            session_db_path=values.get("ARC_SESSION_DB_PATH", "~/.arc/sessions.sqlite3"),
+            file_max_bytes=_positive_int(values, "ARC_FILE_MAX_BYTES", 20 * 1024 * 1024,
+                                         maximum=20 * 1024 * 1024),
         )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Mapping
 
 
@@ -311,11 +312,42 @@ class EmbeddingResponse:
 class AgentEvent:
     type: str
     data: JSON = field(default_factory=dict)
+    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     @property
     def name(self) -> str | None:
         value = self.data.get("name")
         return str(value) if value is not None else None
+
+    @property
+    def request_id(self) -> str | None:
+        value = self.data.get("request_id")
+        return str(value) if value is not None else None
+
+    @property
+    def stage(self) -> str | None:
+        value = self.data.get("stage")
+        return str(value) if value is not None else None
+
+    @property
+    def status(self) -> str | None:
+        value = self.data.get("status")
+        return str(value) if value is not None else None
+
+    @property
+    def message(self) -> str | None:
+        value = self.data.get("message")
+        return str(value) if value is not None else None
+
+    @property
+    def progress(self) -> float | None:
+        value = self.data.get("progress")
+        return float(value) if value is not None else None
+
+    @property
+    def details(self) -> JSON:
+        value = self.data.get("details")
+        return dict(value) if isinstance(value, Mapping) else {}
 
 
 @dataclass(frozen=True, slots=True)
