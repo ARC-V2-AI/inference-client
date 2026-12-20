@@ -174,6 +174,11 @@ class InferenceClient:
         registry = {spec.name: spec for spec in (ensure_tool(item) for item in tools)}
         return PythonToolExecutor(self, registry, **limits)
 
+    def sandbox(self, workspace: str, **options: Any):
+        """Create a fail-closed OS sandbox rooted at a project workspace."""
+        from .sandbox import Sandbox
+        return Sandbox(workspace, **options)
+
     def close(self) -> None:
         self.memory.close()
         self._http.close()
