@@ -1089,3 +1089,44 @@ def test_large_native_tool_arguments_are_archived_after_execution_before_next_re
     assert "[ARC compacted" in observed["retained"]["content"]
     assert len(observed["retained"]["content"]) < 500
     assert agent.messages[-3]["role"] == "assistant"
+
+
+def test_agent_run_python_falls_back_to_native_tools_for_plain_text_response(tmp_path):
+    chat_requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            chat_requests.append(json.loads(request.content))
+            if len(chat_requests) == 1:
+                return httpx.Response(200, json={
+                    "id": "program-generation",
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "👋 Hi! How can I help?"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {},
+                })
+            return httpx.Response(200, json={
+                "id": "native-answer",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "Hello! Ready when you are."},
+                    "finish_reason": "stop",
+                }],
+                "usage": {},
+            })
+        return httpx.Response(200, json={})
+
+    with InferenceClient(
+        config=_config(tmp_path),
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        agent = client.agent(instructions="Be useful.", tools=[])
+        result = agent.run_python("Say hello.", max_output_tokens=128)
+
+    assert result.program.source == "pass"
+    assert result.execution.validation["fallback_to_native"] is True
+    assert result.execution.calls == ()
+    assert result.answer.text == "Hello! Ready when you are."
+    assert len(chat_requests) == 2
+    assert all("tool-code/validate" not in str(item) for item in chat_requests)
+    assert any(event.get("type") == "python_program_fallback_to_native" for event in agent.tool_events)

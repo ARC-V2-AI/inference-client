@@ -35,6 +35,7 @@ from .tools import Tool, tool
 from .types import (
     AudioChunk,
     AudioResult,
+    AudioTranscriptionResult,
     AgentEvent,
     AgentResult,
     AgentTrace,
@@ -65,6 +66,7 @@ __all__ = [
     "AudioResource",
     "AsyncAudioResource",
     "AudioResult",
+    "AudioTranscriptionResult",
     "AudioChunk",
     "AgentEvent",
     "AgentLoopError",

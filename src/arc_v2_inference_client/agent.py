@@ -1572,7 +1572,9 @@ class Agent:
         else:
             raise ToolExecutionError("Agent.run_python() is synchronous; use AsyncAgent.run_python() in an event loop")
         from dataclasses import asdict
-        from .python_tools import PythonAgentRunResult, PythonToolProgram
+        from .python_tools import (
+            PythonAgentRunResult, PythonToolExecution, PythonToolProgram,
+        )
 
         saved_context = self.runtime_context
         if saved_context is not None:
@@ -1591,10 +1593,12 @@ class Agent:
         registry = {name: spec.parameters for name, spec in self.tools.items()}
         protocol = (
             "You are writing a deterministic ARC Python tool program. Return exactly one "
-            "complete fenced Python block and no prose. Call only registered tools as "
-            "tools.<name>(keyword=value). Use simple calculations/transforms between calls. "
-            "Do not access files, networks, processes, environment variables, reflection or "
-            "unregistered code. The SDK will validate the whole program before execution. "
+            "complete fenced Python block and no prose. If no registered tool is needed, "
+            "return a Python block containing only pass. Never place greetings, emojis or "
+            "decorative characters outside Python strings/comments. Call only registered "
+            "tools as tools.<name>(keyword=value). Use simple calculations/transforms between "
+            "calls. Do not access files, networks, processes, environment variables, reflection "
+            "or unregistered code. The SDK validates the whole program before execution. "
             "Registered tool JSON schemas:\\n"
             + json.dumps(registry, ensure_ascii=False, default=str)
         )
@@ -1619,20 +1623,68 @@ class Agent:
             _arc_client_id=self.client_id, _arc_session_id=self.session_id, **kwargs,
         )
         self._messages.append(response.message)
-        program = PythonToolProgram.from_text(response.text)
-        executor = self.client.python_tool_executor(
-            self.tools.values(), max_steps=max_steps,
-            max_iterations=max_program_iterations, timeout_s=timeout_s,
-        )
+        fallback_reason: str | None = None
         try:
-            execution = executor.execute(program)
-        except Exception as exc:
+            program = PythonToolProgram.from_text(response.text)
+        except ValueError as exc:
+            fallback_reason = str(exc)
+            program = None
+
+        execution = None
+        executor = None
+        if fallback_reason is None:
+            executor = self.client.python_tool_executor(
+                self.tools.values(), max_steps=max_steps,
+                max_iterations=max_program_iterations, timeout_s=timeout_s,
+            )
+            try:
+                execution = executor.execute(program)
+            except Exception as exc:
+                validation = executor.last_validation or {}
+                # Validation happens before interpretation. If it rejected the
+                # generated program, no registered tool has run; safely continue
+                # with the Agent's ordinary native tool-calling loop instead.
+                if not executor.last_calls and validation.get("valid") is False:
+                    fallback_reason = f"Runtime rejected the generated tool program: {exc}"
+                else:
+                    self._record_tool_event({
+                        "type": "python_program_failed", "error": str(exc),
+                        "validation": validation,
+                        "calls": [asdict(item) for item in executor.last_calls],
+                    })
+                    raise
+
+        if fallback_reason is not None:
+            fallback_program = PythonToolProgram("pass")
+            fallback_execution = PythonToolExecution(
+                result={"fallback_to_native": True, "reason": fallback_reason},
+                calls=(),
+                validation={"valid": True, "fallback_to_native": True},
+                duration_ms=0.0,
+            )
             self._record_tool_event({
-                "type": "python_program_failed", "error": str(exc),
-                "validation": executor.last_validation or {},
-                "calls": [asdict(item) for item in executor.last_calls],
+                "type": "python_program_fallback_to_native",
+                "reason": fallback_reason[:1_000],
+                "executed": False,
             })
-            raise
+            answer = self.run(
+                "[Programmatic mode fallback] The previous generated Python program was "
+                "invalid or the model returned ordinary prose. It was not executed and no "
+                "tools were called. Continue the original user request using normal "
+                "registered native tools if actions are needed; otherwise answer normally.",
+                trace=trace, **kwargs,
+            )
+            if saved_context is not None:
+                try:
+                    refreshed = self.client.contexts.create(
+                        self._messages, client_id=self.client_id, session_id=self.session_id
+                    )
+                    self.attach_runtime_context(refreshed)
+                except Exception as exc:
+                    self.context_warning = f"Retained context could not be restored after Python orchestration: {exc}"
+            return PythonAgentRunResult(fallback_program, fallback_execution, answer)
+
+        assert program is not None and execution is not None
         self._record_tool_event({
             "type": "python_program_validated", "valid": True,
             "repairs": execution.validation.get("repairs", []),
@@ -2639,7 +2691,9 @@ class AsyncAgent:
     ):
         """Asynchronous opt-in Python orchestration; never executes partial streams."""
         from dataclasses import asdict
-        from .python_tools import PythonAgentRunResult, PythonToolProgram
+        from .python_tools import (
+            PythonAgentRunResult, PythonToolExecution, PythonToolProgram,
+        )
 
         saved_context = self.runtime_context
         if saved_context is not None:
@@ -2658,10 +2712,12 @@ class AsyncAgent:
         registry = {name: spec.parameters for name, spec in self.tools.items()}
         protocol = (
             "You are writing a deterministic ARC Python tool program. Return exactly one "
-            "complete fenced Python block and no prose. Call only registered tools as "
-            "tools.<name>(keyword=value). Use simple calculations/transforms between calls. "
-            "Do not access files, networks, processes, environment variables, reflection or "
-            "unregistered code. The SDK will validate the whole program before execution. "
+            "complete fenced Python block and no prose. If no registered tool is needed, "
+            "return a Python block containing only pass. Never place greetings, emojis or "
+            "decorative characters outside Python strings/comments. Call only registered "
+            "tools as tools.<name>(keyword=value). Use simple calculations/transforms between "
+            "calls. Do not access files, networks, processes, environment variables, reflection "
+            "or unregistered code. The SDK validates the whole program before execution. "
             "Registered tool JSON schemas:\\n"
             + json.dumps(registry, ensure_ascii=False, default=str)
         )
@@ -2687,20 +2743,65 @@ class AsyncAgent:
             _arc_client_id=self.client_id, _arc_session_id=self.session_id, **kwargs,
         )
         self._messages.append(response.message)
-        program = PythonToolProgram.from_text(response.text)
-        executor = self.client.python_tool_executor(
-            self.tools.values(), max_steps=max_steps,
-            max_iterations=max_program_iterations, timeout_s=timeout_s,
-        )
+        fallback_reason: str | None = None
         try:
-            execution = await executor.aexecute(program)
-        except Exception as exc:
+            program = PythonToolProgram.from_text(response.text)
+        except ValueError as exc:
+            fallback_reason = str(exc)
+            program = None
+
+        execution = None
+        executor = None
+        if fallback_reason is None:
+            executor = self.client.python_tool_executor(
+                self.tools.values(), max_steps=max_steps,
+                max_iterations=max_program_iterations, timeout_s=timeout_s,
+            )
+            try:
+                execution = await executor.aexecute(program)
+            except Exception as exc:
+                validation = executor.last_validation or {}
+                if not executor.last_calls and validation.get("valid") is False:
+                    fallback_reason = f"Runtime rejected the generated tool program: {exc}"
+                else:
+                    await self._record_tool_event({
+                        "type": "python_program_failed", "error": str(exc),
+                        "validation": validation,
+                        "calls": [asdict(item) for item in executor.last_calls],
+                    })
+                    raise
+
+        if fallback_reason is not None:
+            fallback_program = PythonToolProgram("pass")
+            fallback_execution = PythonToolExecution(
+                result={"fallback_to_native": True, "reason": fallback_reason},
+                calls=(),
+                validation={"valid": True, "fallback_to_native": True},
+                duration_ms=0.0,
+            )
             await self._record_tool_event({
-                "type": "python_program_failed", "error": str(exc),
-                "validation": executor.last_validation or {},
-                "calls": [asdict(item) for item in executor.last_calls],
+                "type": "python_program_fallback_to_native",
+                "reason": fallback_reason[:1_000],
+                "executed": False,
             })
-            raise
+            answer = await self.run(
+                "[Programmatic mode fallback] The previous generated Python program was "
+                "invalid or the model returned ordinary prose. It was not executed and no "
+                "tools were called. Continue the original user request using normal "
+                "registered native tools if actions are needed; otherwise answer normally.",
+                trace=trace, **kwargs,
+            )
+            if saved_context is not None:
+                try:
+                    refreshed = await self.client.contexts.create(
+                        self._messages, client_id=self.client_id, session_id=self.session_id
+                    )
+                    self.attach_runtime_context(refreshed)
+                except Exception as exc:
+                    self.context_warning = f"Retained context could not be restored after Python orchestration: {exc}"
+            return PythonAgentRunResult(fallback_program, fallback_execution, answer)
+
+        assert program is not None and execution is not None
         await self._record_tool_event({
             "type": "python_program_validated", "valid": True,
             "repairs": execution.validation.get("repairs", []),
