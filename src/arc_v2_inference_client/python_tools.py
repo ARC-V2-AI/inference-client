@@ -31,13 +31,14 @@ class PythonToolProgram:
         """Extract a complete Python code block from a completed model response."""
         value = text.strip()
         if value.startswith("```"):
-            first_newline = value.find("\n")
-            if first_newline < 0 or not value.endswith("```"):
-                raise ValueError("incomplete Python tool-program fence")
-            language = value[3:first_newline].strip().casefold()
-            if language not in {"python", "py"}:
-                raise ValueError("expected a python fenced program")
-            value = value[first_newline + 1:-3].strip()
+            match = re.fullmatch(
+                r"```[ \\t]*(python|py)[ \\t]*\\r?\\n(.*?)\\r?\\n```",
+                value,
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if match is None:
+                raise ValueError("expected one complete fenced Python tool program")
+            value = match.group(2).strip()
         if not value:
             raise ValueError("tool program is empty")
         return cls(value)
