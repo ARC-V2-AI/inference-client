@@ -919,6 +919,12 @@ class Agent:
         Generated programs are fully collected, validated remotely, and interpreted
         locally; normal Function Tool Calling remains the default Agent behavior.
         """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise ToolExecutionError("Agent.run_python() is synchronous; use AsyncAgent.run_python() in an event loop")
         from dataclasses import asdict
         from .python_tools import PythonAgentRunResult, PythonToolProgram
 
