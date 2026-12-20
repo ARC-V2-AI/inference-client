@@ -1,6 +1,10 @@
 """Client SDK for the ARC V2 inference-runtime service."""
 
 from .agent import Agent, AsyncAgent
+from .sandbox import (
+    Sandbox, SandboxConfigurationError, SandboxError, SandboxLimits,
+    SandboxProcessInfo, SandboxResult, SandboxUnavailableError,
+)
 from .client import AsyncInferenceClient, InferenceClient
 from .config import ClientConfig
 from .errors import (
@@ -48,6 +52,13 @@ __version__ = "3.3.0"
 
 __all__ = [
     "Agent",
+    "Sandbox",
+    "SandboxLimits",
+    "SandboxResult",
+    "SandboxProcessInfo",
+    "SandboxError",
+    "SandboxUnavailableError",
+    "SandboxConfigurationError",
     "AgentEvent",
     "AgentLoopError",
     "AgentResult",
