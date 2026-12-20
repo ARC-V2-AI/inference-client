@@ -976,6 +976,10 @@ class Agent:
             instructions=instructions or "You are a delegated ARC subagent. Work only on the assigned task and return a concise structured report.",
             tools=tools, max_iterations=self.max_iterations, tool_choice="auto",
             tool_error_mode=self.tool_error_mode, memory=False, enable_notes=True,
+            compaction_enabled=self.compaction_enabled,
+            compaction_threshold=self.compaction_threshold,
+            compaction_recent_turns=self.compaction_recent_turns,
+            compaction_summary_tokens=self.compaction_summary_tokens,
             **child_defaults,
             trace_callback=lambda event: self._emit_local_event("subagent_" + event.type, event.data),
         )
@@ -1861,6 +1865,10 @@ class AsyncAgent:
             instructions=instructions or "You are a delegated ARC subagent. Work only on the assigned task and return a concise structured report.",
             tools=tools, max_iterations=self.max_iterations, tool_choice="auto",
             tool_error_mode=self.tool_error_mode, memory=False, enable_notes=True,
+            compaction_enabled=self.compaction_enabled,
+            compaction_threshold=self.compaction_threshold,
+            compaction_recent_turns=self.compaction_recent_turns,
+            compaction_summary_tokens=self.compaction_summary_tokens,
             **child_defaults,
             trace_callback=lambda event: self._emit_local_event("subagent_" + event.type, event.data),
         )

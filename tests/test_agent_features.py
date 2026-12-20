@@ -686,3 +686,89 @@ async def test_async_context_check_kwargs_include_tools_and_token_budget(tmp_pat
     assert captured["reasoning_effort"] == "high"
     assert captured["tools"][0]["function"]["name"] == "inspect_file"
     assert check.fits is True
+
+
+
+def test_run_subagent_snapshots_and_restores_parent_runtime_context(tmp_path):
+    captured = []
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/runtime/contexts"):
+            context_id = "ctx-main" if not any(item[0] == "create" for item in calls) else "ctx-child"
+            calls.append(("create", context_id, json.loads(request.content)))
+            return httpx.Response(200, json={"context_id": context_id})
+        if path.endswith("/runtime/contexts/ctx-main/suspend"):
+            calls.append(("suspend-main",))
+            return httpx.Response(200, json={
+                "context_id": "ctx-main", "status": "suspended",
+                "snapshot_available": True, "snapshot_bytes": 4096,
+                "snapshot_bytes_in_use": 4096,
+            })
+        if path.endswith("/runtime/contexts/ctx-main/resume"):
+            calls.append(("resume-main",))
+            return httpx.Response(200, json={
+                "restored": True, "reconstructed": False,
+                "context": {"context_id": "ctx-main", "status": "active"},
+            })
+        if path.endswith("/runtime/contexts/ctx-child"):
+            return httpx.Response(200, json={
+                "context_id": "ctx-child", "status": "active",
+                "snapshot_available": False,
+            })
+        if path.endswith("/runtime/contexts/ctx-child"):
+            return httpx.Response(200, json={"released": True})
+        if path.endswith("/context/inspect"):
+            body = json.loads(request.content)
+            captured.append(body)
+            return httpx.Response(200, json={
+                "prompt_tokens": 64,
+                "max_output_tokens": body.get("max_tool_call_tokens", 512),
+                "context_window": body.get("context_limit", 8192),
+                "remaining_tokens": 7000,
+                "fits": True,
+            })
+        if path.endswith("/chat/completions"):
+            assert request.headers.get("X-ARC-Context-ID") == "ctx-child"
+            return httpx.Response(200, json={
+                "id": "subagent-response",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "review complete"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 64, "completion_tokens": 24, "total_tokens": 88},
+            })
+        return httpx.Response(200, json={})
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        events = []
+        main = client.agent(
+            instructions="Main instructions.",
+            max_output_tokens=1024,
+            max_tool_call_tokens=3072,
+            context_limit=16_384,
+            subagent_context_limit=8192,
+            subagent_max_tool_call_tokens=1024,
+            compaction_enabled=False,
+            event_callback=events.append,
+        )
+        main_context = main.create_runtime_context()
+        report = main.run_subagent("Inspect the context transition.", instructions="Child instructions.")
+        main.flush_events()
+
+    assert report["findings"] == "review complete"
+    assert report["runtime_handoff"]["parent_suspend"]["snapshot_available"] is True
+    assert report["runtime_handoff"]["parent_suspend"]["snapshot_bytes"] == 4096
+    assert report["runtime_handoff"]["parent_resume"]["restored"] is True
+    assert report["runtime_handoff"]["parent_resume"]["reconstructed"] is False
+    assert report["runtime_handoff"]["child_release"]["released"] is True
+    assert any(item[0] == "suspend-main" for item in calls)
+    assert any(item[0] == "resume-main" for item in calls)
+    assert captured[0]["max_tool_call_tokens"] == 1024
+    assert captured[0]["context_limit"] == 8192
+    assert any(event.type == "subagent_parent_context_suspended" for event in events)
+    assert any(event.type == "subagent_parent_context_resumed" for event in events)
+    assert main.runtime_context.id == main_context.id
