@@ -544,7 +544,7 @@ def test_deterministic_compaction_fallback_preserves_recent_user_context():
     assert summary["goal"] == "Fix the Tetris controls and test them."
     assert summary["summary_source"] == "deterministic_fallback"
     assert any("Earlier answer" in item for item in summary["important_facts"])
-    assert "archived transcript" in summary["next_action"]
+    assert "missing details" in summary["next_action"]
 
 
 def test_compact_uses_deterministic_fallback_when_model_json_is_invalid(tmp_path):
@@ -573,7 +573,12 @@ def test_compact_uses_deterministic_fallback_when_model_json_is_invalid(tmp_path
         config=_config(tmp_path),
         transport=httpx.MockTransport(runtime_handler),
     ) as client:
-        agent = client.agent(instructions="Be concise.", compaction_enabled=False)
+        events = []
+        agent = client.agent(
+            instructions="Be concise.",
+            compaction_enabled=False,
+            event_callback=events.append,
+        )
         agent.restore_state({
             "schema_version": 1,
             "messages": [
@@ -586,8 +591,12 @@ def test_compact_uses_deterministic_fallback_when_model_json_is_invalid(tmp_path
             ],
         })
         result = agent.compact(keep_recent_turns=1, max_summary_tokens=512)
+        agent.flush_events()
 
     assert result["compacted"] is True
+    assert "context_compaction_summary_started" in [event.type for event in events]
+    assert "context_compaction_fallback" in [event.type for event in events]
+    assert "context_compaction_completed" in [event.type for event in events]
     assert agent.summary is not None
     assert agent.summary["summary_source"] == "deterministic_fallback"
     assert "Make the game playable" in agent.summary["goal"]
