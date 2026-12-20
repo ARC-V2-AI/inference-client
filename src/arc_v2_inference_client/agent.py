@@ -648,10 +648,23 @@ class Agent:
             self.tools[spec.name] = spec
 
     def reset(self) -> None:
-        """Discard this agent's local working history, keeping its instructions."""
+        """Discard local history and release any retained Runtime KV context."""
+        context = self.runtime_context
+        self.runtime_context = None
+        if context is not None and not context.released:
+            try:
+                context.release()
+                self._emit_local_event("runtime_context_released", {
+                    "stage": "context_lifecycle", "status": "completed",
+                    "context_id": context.id, "reason": "agent_reset",
+                })
+            except Exception as exc:
+                self.context_warning = f"Runtime context release during reset failed: {type(exc).__name__}: {exc}"
         self._messages = []
+        self._pending_context_messages.clear()
         if self.instructions:
             self._messages.append({"role": "system", "content": self.instructions})
+        self._memory_initialized = False
         self.last_result = None
 
     def export_state(self) -> dict[str, Any]:
@@ -1179,9 +1192,11 @@ class Agent:
         **kwargs: Any,
     ) -> AgentResult:
         started_at = time.perf_counter()
+        params = {key: value for key, value in self.defaults.items() if value is not None}
+        params.update(kwargs)
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
         self._messages.append(user_message)
-        context_reseeded = self._preflight_context()
+        context_reseeded = self._preflight_context(params)
         pending_delta: list[dict[str, Any]] = (
             [] if context_reseeded
             else self._pending_context_messages + [user_message]
@@ -1373,9 +1388,11 @@ class Agent:
         self, prompt: str, *, trace: bool = False, **kwargs: Any
     ) -> Iterator[StreamEvent | AgentEvent]:
         started_at = time.perf_counter()
+        params = {key: value for key, value in self.defaults.items() if value is not None}
+        params.update(kwargs)
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
         self._messages.append(user_message)
-        context_reseeded = self._preflight_context()
+        context_reseeded = self._preflight_context(params)
         pending_delta: list[dict[str, Any]] = (
             [] if context_reseeded
             else self._pending_context_messages + [user_message]
@@ -1592,10 +1609,23 @@ class AsyncAgent:
             self.tools[spec.name] = spec
 
     def reset(self) -> None:
+        """Reset local history; use areset() to release async Runtime resources."""
         self._messages = []
+        self._pending_context_messages.clear()
         if self.instructions:
             self._messages.append({"role": "system", "content": self.instructions})
+        self._memory_initialized = False
         self.last_result = None
+
+    async def areset(self) -> None:
+        context = self.runtime_context
+        self.runtime_context = None
+        if context is not None and not context.released:
+            try:
+                await context.release()
+            except Exception as exc:
+                self.context_warning = f"Runtime context release during reset failed: {type(exc).__name__}: {exc}"
+        self.reset()
 
     def export_state(self) -> dict[str, Any]:
         return {"schema_version": 1, "messages": self.messages, "title": self.title,
@@ -2070,9 +2100,11 @@ class AsyncAgent:
         **kwargs: Any,
     ) -> AgentResult:
         started_at = time.perf_counter()
+        params = {key: value for key, value in self.defaults.items() if value is not None}
+        params.update(kwargs)
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
         self._messages.append(user_message)
-        context_reseeded = await self._preflight_context()
+        context_reseeded = await self._preflight_context(params)
         pending_delta: list[dict[str, Any]] = (
             [] if context_reseeded
             else self._pending_context_messages + [user_message]
@@ -2283,9 +2315,11 @@ class AsyncAgent:
         self, prompt: str, *, trace: bool = False, **kwargs: Any
     ) -> AsyncIterator[StreamEvent | AgentEvent]:
         started_at = time.perf_counter()
+        params = {key: value for key, value in self.defaults.items() if value is not None}
+        params.update(kwargs)
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
         self._messages.append(user_message)
-        context_reseeded = await self._preflight_context()
+        context_reseeded = await self._preflight_context(params)
         pending_delta: list[dict[str, Any]] = (
             [] if context_reseeded
             else self._pending_context_messages + [user_message]
