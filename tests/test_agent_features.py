@@ -597,10 +597,13 @@ def test_stream_recovers_from_incomplete_native_tool_call(tmp_path):
 
 def test_incomplete_native_tool_call_is_not_returned_as_success(tmp_path):
     request_count = 0
+    recovery_messages = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal request_count
         request_count += 1
+        if request_count == 2:
+            recovery_messages.extend(json.loads(request.content.decode()).get("messages", []))
         if request_count == 1:
             return httpx.Response(200, json={
                 "id": "chat-incomplete",
@@ -633,7 +636,7 @@ def test_incomplete_native_tool_call_is_not_returned_as_success(tmp_path):
     assert any(
         message.get("role") == "user"
         and "not executed" in str(message.get("content", "")).lower()
-        for message in agent.messages
+        for message in recovery_messages
     )
 
 
