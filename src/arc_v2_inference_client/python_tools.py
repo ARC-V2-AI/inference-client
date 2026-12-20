@@ -28,17 +28,34 @@ class PythonToolProgram:
 
     @classmethod
     def from_text(cls, text: str) -> "PythonToolProgram":
-        """Extract a complete Python code block from a completed model response."""
-        value = text.strip()
-        if value.startswith("```"):
-            match = re.fullmatch(
-                r"```[ \t]*(python|py)[ \t]*\r?\n(.*?)\r?\n```",
-                value,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-            if match is None:
-                raise ValueError("expected one complete fenced Python tool program")
-            value = match.group(2).strip()
+        """Extract one complete Python program, ignoring accidental model preamble."""
+        value = str(text or "").strip()
+        if not value:
+            raise ValueError("tool program is empty")
+
+        # Local models sometimes prepend a greeting, emoji or one sentence before
+        # their fenced program. The fence is an unambiguous boundary: execute only
+        # the single Python block and discard all surrounding prose.
+        matches = list(re.finditer(
+            r"```[ \t]*(?:python|py)[ \t]*\r?\n(.*?)\r?\n```",
+            value,
+            flags=re.IGNORECASE | re.DOTALL,
+        ))
+        if len(matches) > 1:
+            raise ValueError("expected one Python tool block, received multiple blocks")
+        if matches:
+            value = matches[0].group(1).strip()
+        elif value.startswith("```"):
+            raise ValueError("expected one complete fenced Python tool program")
+        else:
+            # Bare Python is accepted for compatible models, but natural-language
+            # answers are routed back to native tool calling by Agent.run_python.
+            try:
+                ast.parse(value)
+            except SyntaxError as exc:
+                raise ValueError(
+                    "model returned prose instead of a valid Python tool program"
+                ) from exc
         if not value:
             raise ValueError("tool program is empty")
         return cls(value)
