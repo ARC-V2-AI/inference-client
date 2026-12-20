@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import json
+import queue
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
@@ -21,6 +23,52 @@ from .types import (
 )
 
 T = TypeVar("T")
+
+
+_EVENT_QUEUE: queue.Queue[tuple[Any, AgentEvent]] = queue.Queue(maxsize=512)
+
+
+def _event_worker() -> None:
+    while True:
+        callback, event = _EVENT_QUEUE.get()
+        try:
+            callback(event)
+        except Exception:
+            # Progress callbacks are observational and must not break an Agent.
+            pass
+        finally:
+            _EVENT_QUEUE.task_done()
+
+
+_EVENT_THREAD = threading.Thread(target=_event_worker, name="arc-agent-events", daemon=True)
+_EVENT_THREAD.start()
+
+
+def _enqueue_event(callback: Any, event: AgentEvent) -> None:
+    if callback is None:
+        return
+    try:
+        _EVENT_QUEUE.put_nowait((callback, event))
+    except queue.Full:
+        # Keep the queue bounded. Drop low-priority updates; make room for a
+        # terminal event so the UI can always observe completion/failure.
+        terminal = event.type.endswith(("_completed", "_failed", "_cancelled", "_error"))
+        if not terminal:
+            return
+        try:
+            _EVENT_QUEUE.get_nowait()
+            _EVENT_QUEUE.task_done()
+        except queue.Empty:
+            pass
+        try:
+            _EVENT_QUEUE.put_nowait((callback, event))
+        except queue.Full:
+            pass
+
+
+def flush_agent_events() -> None:
+    """Wait for previously queued callback events; primarily useful in tests."""
+    _EVENT_QUEUE.join()
 
 
 class _TraceEvents(list[AgentEvent]):
@@ -349,6 +397,10 @@ class Agent:
         """Current local working transcript (mutable copy)."""
         return copy.deepcopy(self._messages)
 
+    def flush_events(self) -> None:
+        """Wait for queued progress callbacks to finish."""
+        flush_agent_events()
+
     def add_tools(self, tools: Iterable[Any]) -> None:
         for value in tools:
             spec = ensure_tool(value)
@@ -600,7 +652,7 @@ class Agent:
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
         tool_definitions = [spec.definition() for spec in self.tools.values()]
-        trace_events = _TraceEvents(trace, self.event_callback)
+        trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
@@ -687,7 +739,7 @@ class Agent:
             generation_messages[system_index]["content"] = existing + "\\n\\n" + protocol
         request_id = uuid.uuid4().hex
         self.last_request_id = request_id
-        _TraceEvents(False, self.event_callback).append(
+        _TraceEvents(False, lambda event: _enqueue_event(self.event_callback, event)).append(
             AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "python_program_generation"})
         )
         response = self.client.chat.create(
@@ -750,7 +802,7 @@ class Agent:
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
-        trace_events = _TraceEvents(trace, self.event_callback)
+        trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
@@ -907,6 +959,10 @@ class AsyncAgent:
         if self.last_result is not None and self.last_result.response.warning:
             return self.last_result.response.warning
         return self.memory_warning
+
+    def flush_events(self) -> None:
+        """Wait for queued progress callbacks to finish."""
+        flush_agent_events()
 
     def add_tools(self, tools: Iterable[Any]) -> None:
         for value in tools:
@@ -1158,7 +1214,7 @@ class AsyncAgent:
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
         tool_definitions = [spec.definition() for spec in self.tools.values()]
-        trace_events = _TraceEvents(trace, self.event_callback)
+        trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
@@ -1271,7 +1327,7 @@ class AsyncAgent:
             generation_messages[system_index]["content"] = existing + "\\n\\n" + protocol
         request_id = uuid.uuid4().hex
         self.last_request_id = request_id
-        _TraceEvents(False, self.event_callback).append(
+        _TraceEvents(False, lambda event: _enqueue_event(self.event_callback, event)).append(
             AgentEvent("runtime_request_submitted", {"request_id": request_id, "stage": "python_program_generation"})
         )
         response = await self.client.chat.create(
@@ -1336,7 +1392,7 @@ class AsyncAgent:
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
-        trace_events = _TraceEvents(trace, self.event_callback)
+        trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
