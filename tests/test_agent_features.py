@@ -1470,3 +1470,63 @@ def test_preflight_compacts_a_long_single_user_turn_and_keeps_recent_tool_cycle(
     assert "Capture a browser screenshot" in agent.summary["open_tasks"]
     assert agent.archived_transcripts
     assert agent.notes.search("", tags=["arc-active-task"], limit=1)
+
+
+def test_compaction_falls_back_when_summarizer_request_is_rejected(tmp_path):
+    summary_requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            summary_requests.append(request)
+            return httpx.Response(
+                413,
+                json={
+                    "error": {
+                        "message": "summary request does not fit the active context window",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        if request.url.path.endswith("/context/inspect"):
+            return httpx.Response(200, json={
+                "prompt_tokens": 400,
+                "context_window": 16_384,
+                "remaining_tokens": 15_000,
+                "fits": True,
+                "max_output_tokens": 512,
+                "safety_margin_tokens": 128,
+            })
+        return httpx.Response(200, json={})
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        events = []
+        agent = client.agent(
+            instructions="Keep the task context accurate.",
+            memory=False,
+            enable_notes=True,
+            event_callback=events.append,
+        )
+        agent.restore_state({
+            "schema_version": 1,
+            "messages": [
+                {"role": "system", "content": "Keep the task context accurate."},
+                {"role": "user", "content": "Initial project requirements"},
+                {"role": "assistant", "content": "Project structure decided."},
+                {"role": "user", "content": "Implement the first part."},
+                {"role": "assistant", "content": "First part is complete."},
+                {"role": "user", "content": "Continue and verify the project."},
+                {"role": "assistant", "content": "I will inspect the result."},
+            ],
+        })
+        result = agent.compact(keep_recent_turns=1, max_summary_tokens=256)
+        agent.flush_events()
+
+    assert summary_requests
+    assert result["compacted"] is True
+    assert agent.summary is not None
+    assert agent.summary["summary_source"] == "deterministic_fallback"
+    assert agent.summary["goal"] == "Implement the first part." or "Continue and verify the project." in agent.summary["goal"]
+    assert any(event.type == "context_compaction_fallback" for event in events)
+    assert any(event.type == "context_compaction_completed" for event in events)
