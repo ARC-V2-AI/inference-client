@@ -269,3 +269,9 @@ agent.disable_tools(["browser_inspect"])
 The registry is not deleted when a tool is hidden. This keeps capability activation
 cheap and local to the harness; it does not add a catalogue or instructions to the
 model context.
+
+
+When `set_available_tools()`, `enable_tools()` or `disable_tools()` is called
+from a tool implementation, the Agent rebuilds the advertised function schemas
+before the next model iteration in the same `run()` or `stream()`. The harness
+can therefore stage capabilities without ending the task or restarting the Agent.
