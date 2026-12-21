@@ -1530,3 +1530,45 @@ def test_compaction_falls_back_when_summarizer_request_is_rejected(tmp_path):
     assert agent.summary["goal"] == "Implement the first part." or "Continue and verify the project." in agent.summary["goal"]
     assert any(event.type == "context_compaction_fallback" for event in events)
     assert any(event.type == "context_compaction_completed" for event in events)
+
+
+
+def test_agent_loop_guard_stops_repeated_failed_pip_installs_with_mirror_variants():
+    from arc_v2_inference_client.agent import _ToolLoopGuard
+
+    guard = _ToolLoopGuard()
+    first = {
+        "ok": True,
+        "exit_code": 0,
+        "stdout": "Temporary failure in name resolution while contacting pypi.org",
+        "stderr": "",
+    }
+    second = {
+        "ok": True,
+        "exit_code": 0,
+        "stdout": "Could not resolve host: files.pythonhosted.org",
+        "stderr": "",
+    }
+    first_command = "pip3 install reportlab --break-system-packages"
+    retry_command = (
+        "pip3 install reportlab --index-url https://files.pythonhosted.org/simple/ "
+        "--trusted-host files.pythonhosted.org"
+    )
+
+    assert guard.observe("run_command", {"command": first_command}, json.dumps(first)) is None
+    detected = guard.observe("run_command", {"command": retry_command}, json.dumps(second))
+    assert detected is not None
+    assert detected["cause"] == "dns-resolution"
+    assert detected["repeated_failures"] == 2
+
+
+def test_agent_loop_guard_resets_after_a_successful_tool_call():
+    from arc_v2_inference_client.agent import _ToolLoopGuard
+
+    guard = _ToolLoopGuard()
+    failure = json.dumps({"ok": False, "message": "Permission denied"})
+    success = json.dumps({"ok": True, "result": "created"})
+
+    assert guard.observe("write_file", {"path": "report.md", "content": "x"}, failure) is None
+    assert guard.observe("write_file", {"path": "report.md", "content": "x"}, success) is None
+    assert guard.observe("write_file", {"path": "report.md", "content": "x"}, failure) is None
