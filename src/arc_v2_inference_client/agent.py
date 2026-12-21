@@ -992,7 +992,7 @@ def _task_retry_blocker(
         "ok": False, "blocked": True,
         "message": f"Task Focus Guard blocked '{family}' after {latest.get('count')} failed attempts: {reason}",
         "failure_causes": cause_summary,
-        "next_step": "Do not retry this operation family. Ask the user for the missing capability or choose a genuinely different path.",
+        "next_step": "Do not repeat or retry this operation family. Ask the user for the missing capability or choose a genuinely different path.",
         "failure_count": int(latest.get("count", 2) or 2),
     }
 
