@@ -40,7 +40,18 @@ jobs:
           set -euo pipefail
           TAG="v${VERSION}"
 
-          if ! git ls-remote --exit-code origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+          if git ls-remote --exit-code origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG_COMMIT="$(git ls-remote origin "refs/tags/${TAG}^{}" | awk '{print $1}')"
+            if [[ -z "${TAG_COMMIT}" ]]; then
+              TAG_COMMIT="$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')"
+            fi
+            if [[ "${TAG_COMMIT}" != "${GITHUB_SHA}" ]]; then
+              echo "Release tag ${TAG} points to ${TAG_COMMIT}, not source commit ${GITHUB_SHA}."
+              echo "Refusing to overwrite release assets for a different source revision."
+              exit 1
+            fi
+            echo "Verified release tag ${TAG} points to this commit."
+          else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git tag -a "${TAG}" "${GITHUB_SHA}" -m "ARC Inference Client ${TAG}"
