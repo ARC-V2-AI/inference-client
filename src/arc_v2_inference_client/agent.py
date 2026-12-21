@@ -2519,7 +2519,7 @@ class Agent:
             try:
                 tool_results = _tool_messages(
                     response.tool_calls,
-                    self.tools,
+                    self.available_tools,
                     error_mode=self.tool_error_mode,
                     trace=trace_events,
                     include_trace=trace,
