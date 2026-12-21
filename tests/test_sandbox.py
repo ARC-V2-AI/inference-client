@@ -99,6 +99,8 @@ def test_sandbox_pip_installs_into_persistent_workspace_venv(tmp_path, monkeypat
     assert (tmp_path / ".arc-sandbox" / "venv" / "pyvenv.cfg").is_file()
     assert (tmp_path / ".arc-sandbox" / "venv" / "bin" / "pip").is_file()
     assert (tmp_path / ".arc-sandbox" / "venv" / "bin" / "python").is_file()
+    pip_launcher = (tmp_path / ".arc-sandbox" / "venv" / "bin" / "pip").read_text(encoding="utf-8")
+    assert pip_launcher.splitlines()[0] == "#!/workspace/.arc-sandbox/venv/bin/python"
     venv_config = (tmp_path / ".arc-sandbox" / "venv" / "pyvenv.cfg").read_text(encoding="utf-8")
     assert "home = /usr/bin" in venv_config
     assert (tmp_path / ".arc-sandbox" / "pip-cache").is_dir()
