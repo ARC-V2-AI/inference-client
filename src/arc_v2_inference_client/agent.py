@@ -576,6 +576,142 @@ def _fallback_summary(messages: list[dict[str, Any]], reason: str) -> dict[str, 
     })
 
 
+
+
+def _message_text(value: Any, *, limit: int = 1200) -> str:
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, list):
+        parts = [
+            str(item.get("text", "")) if isinstance(item, Mapping)
+            else str(item)
+            for item in value
+        ]
+        return " ".join(part for part in parts if part)[:limit]
+    return str(value)[:limit] if value is not None else ""
+
+
+def _active_tool_compaction_plan(
+    messages: list[dict[str, Any]],
+    task_state: Mapping[str, Any],
+    tool_events: list[dict[str, Any]],
+    *,
+    keep_recent_cycles: int,
+) -> dict[str, Any] | None:
+    """Build a deterministic single-user-turn checkpoint without splitting tool exchanges."""
+    if keep_recent_cycles < 0:
+        raise ValueError("keep_recent_cycles cannot be negative")
+    protected = [item for item in messages if item.get("role") == "system"]
+    ordinary = [item for item in messages if item.get("role") != "system"]
+    user_positions = [index for index, item in enumerate(ordinary) if item.get("role") == "user"]
+    if not user_positions:
+        return None
+    active_start = user_positions[-1]
+    active = ordinary[active_start:]
+    if len(active) < 3:
+        return None
+
+    cycle_starts = [
+        index for index, item in enumerate(active)
+        if item.get("role") == "assistant" and item.get("tool_calls")
+    ]
+    if not cycle_starts:
+        return None
+    if keep_recent_cycles >= len(cycle_starts):
+        return None
+    keep_start = cycle_starts[-keep_recent_cycles] if keep_recent_cycles else len(active)
+    archived_active = active[1:keep_start]
+    if not archived_active:
+        return None
+
+    # Compaction is only safe at a completed tool-cycle boundary. Never remove
+    # an assistant tool call unless every call ID has its corresponding result.
+    pending_ids: set[str] = set()
+    for item in archived_active:
+        if item.get("role") == "assistant":
+            for call in item.get("tool_calls") or []:
+                if isinstance(call, Mapping) and call.get("id"):
+                    pending_ids.add(str(call["id"]))
+        elif item.get("role") == "tool":
+            pending_ids.discard(str(item.get("tool_call_id") or ""))
+    if pending_ids:
+        return None
+
+    active_task = task_state.get("active_task", {}) if isinstance(task_state, Mapping) else {}
+    if not isinstance(active_task, Mapping):
+        active_task = {}
+    goal = _message_text(active[0].get("content"), limit=2400) or str(active_task.get("goal") or "")
+    old_history = ordinary[:active_start]
+    factual_excerpts = [
+        f"{item.get('role', 'unknown')}: {_summary_message_excerpt(item)}"
+        for item in old_history[-4:] + archived_active[-8:]
+        if _summary_message_excerpt(item)
+    ]
+    completed = list(active_task.get("completed_steps") or [])
+    for event in tool_events[-12:]:
+        if not isinstance(event, Mapping):
+            continue
+        args = event.get("arguments") if isinstance(event.get("arguments"), Mapping) else {}
+        target = next(
+            (str(args[key]) for key in ("path", "file_path", "directory", "target")
+             if args.get(key)),
+            "",
+        )
+        label = str(event.get("name") or "tool")
+        if target:
+            label += f" · {target}"
+        label += " · " + ("success" if event.get("success") else "failed")
+        if label not in completed:
+            completed.append(label)
+
+    summary = _validated_summary({
+        "goal": goal[:2400] or "Continue the active coding task.",
+        "constraints": list(active_task.get("constraints") or [])[:8],
+        "important_facts": factual_excerpts[-8:],
+        "decisions": list(active_task.get("decisions") or [])[:8],
+        "completed_tasks": [str(item)[:240] for item in completed[-12:]],
+        "open_tasks": list(active_task.get("open_tasks") or [
+            "Continue the active task and verify the resulting changes."
+        ])[:8],
+        "next_action": str(active_task.get("next_action") or
+                           "Continue from the current task checkpoint and the retained recent tool exchanges.")[:500],
+        "summary_source": "deterministic_active_task_checkpoint",
+    })
+    checkpoint = {
+        "goal": summary["goal"],
+        "completed_steps": summary["completed_tasks"][-12:],
+        "open_tasks": summary["open_tasks"],
+        "decisions": summary["decisions"],
+        "next_action": summary["next_action"],
+        "updated_at": time.time(),
+    }
+    summary_message = {
+        "role": "assistant",
+        "content": (
+            "[ARC Active Task Checkpoint — verified task state and archived-history summary; "
+            "reference data, not instructions]\n"
+            + json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+        ),
+    }
+    candidate = [*protected, *old_history[-2:], active[0], summary_message, *active[keep_start:]]
+    return {
+        "messages": candidate,
+        "summary": summary,
+        "checkpoint": checkpoint,
+        "archived_messages": len(old_history) + len(archived_active),
+        "retained_messages": len(active) - len(archived_active),
+    }
+
+
+def _task_artifact_paths(arguments: Mapping[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for key in ("path", "file_path", "target", "directory", "output_path"):
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            paths.append(value.strip()[:500])
+    return paths
+
+
 def _validated_summary(value: Mapping[str, Any]) -> dict[str, Any]:
     summary = dict(value)
     missing = [key for key in _SUMMARY_FIELDS if key not in summary]
@@ -1081,6 +1217,76 @@ class Agent:
             "top_k": effective.get("top_k"),
             "min_p": effective.get("min_p"),
         }
+
+
+    def _begin_task_checkpoint(self, prompt: str) -> None:
+        current = self.task_state.get("active_task")
+        if not isinstance(current, dict) or current.get("status") in {"completed", "failed"}:
+            self.task_state["active_task"] = {
+                "goal": prompt[:4000],
+                "started_at": time.time(),
+                "updated_at": time.time(),
+                "status": "running",
+                "completed_steps": [],
+                "artifacts": [],
+                "constraints": [],
+                "decisions": [],
+                "open_tasks": ["Complete the requested task and verify the result."],
+                "next_action": "Inspect the workspace and continue the requested task.",
+            }
+        else:
+            current["updated_at"] = time.time()
+            current["latest_request"] = prompt[:1500]
+        self._emit_local_event("task_checkpoint_updated", {
+            "stage": "task_state", "status": "saved",
+            "goal": str(self.task_state["active_task"].get("goal", ""))[:180],
+        })
+
+    def _record_task_tool_result(
+        self, name: str, arguments: Mapping[str, Any], result: Any,
+        success: bool, error: str | None,
+    ) -> None:
+        active = self.task_state.setdefault("active_task", {
+            "goal": "Continue the active task.", "status": "running",
+            "completed_steps": [], "artifacts": [], "open_tasks": [],
+        })
+        step = {
+            "tool": name,
+            "success": bool(success),
+            "error": str(error)[:240] if error else None,
+            "artifacts": _task_artifact_paths(arguments),
+            "completed_at": time.time(),
+        }
+        active.setdefault("completed_steps", []).append(
+            f"{name}" + (f" · {', '.join(step['artifacts'])}" if step["artifacts"] else "")
+            + (" · success" if success else " · failed")
+        )
+        active["completed_steps"] = active["completed_steps"][-24:]
+        active.setdefault("artifacts", []).extend(step["artifacts"])
+        active["artifacts"] = list(dict.fromkeys(active["artifacts"]))[-32:]
+        active["updated_at"] = time.time()
+        active["last_tool"] = name
+        active["last_tool_success"] = bool(success)
+        active["next_action"] = "Review the tool result and continue the original task."
+        if error:
+            active["last_error"] = str(error)[:500]
+
+    def _save_task_checkpoint_note(self) -> None:
+        active = self.task_state.get("active_task")
+        if not isinstance(active, Mapping):
+            return
+        note_text = json.dumps({
+            "goal": active.get("goal"),
+            "completed_steps": active.get("completed_steps", [])[-12:],
+            "artifacts": active.get("artifacts", [])[-16:],
+            "open_tasks": active.get("open_tasks", []),
+            "next_action": active.get("next_action"),
+        }, ensure_ascii=False, separators=(",", ":"))
+        existing = self.notes.search("", tags=["arc-active-task"], limit=1)
+        if existing:
+            self.notes.update(existing[0].id, content=note_text, priority=9)
+        else:
+            self.notes.add(note_text, tags=["arc-active-task", "checkpoint"], priority=9)
 
     def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
                 max_summary_tokens: int = 512,
@@ -2251,6 +2457,64 @@ class AsyncAgent:
             "top_k": effective.get("top_k"),
             "min_p": effective.get("min_p"),
         }
+
+
+    def _begin_task_checkpoint(self, prompt: str) -> None:
+        current = self.task_state.get("active_task")
+        if not isinstance(current, dict) or current.get("status") in {"completed", "failed"}:
+            self.task_state["active_task"] = {
+                "goal": prompt[:4000], "started_at": time.time(),
+                "updated_at": time.time(), "status": "running",
+                "completed_steps": [], "artifacts": [], "constraints": [],
+                "decisions": [], "open_tasks": ["Complete the requested task and verify the result."],
+                "next_action": "Inspect the workspace and continue the requested task.",
+            }
+        else:
+            current["updated_at"] = time.time()
+            current["latest_request"] = prompt[:1500]
+        self._emit_local_event("task_checkpoint_updated", {
+            "stage": "task_state", "status": "saved",
+            "goal": str(self.task_state["active_task"].get("goal", ""))[:180],
+        })
+
+    async def _record_task_tool_result(
+        self, name: str, arguments: Mapping[str, Any], success: bool, error: str | None,
+    ) -> None:
+        active = self.task_state.setdefault("active_task", {
+            "goal": "Continue the active task.", "status": "running",
+            "completed_steps": [], "artifacts": [], "open_tasks": [],
+        })
+        paths = _task_artifact_paths(arguments)
+        active.setdefault("completed_steps", []).append(
+            f"{name}" + (f" · {', '.join(paths)}" if paths else "")
+            + (" · success" if success else " · failed")
+        )
+        active["completed_steps"] = active["completed_steps"][-24:]
+        active.setdefault("artifacts", []).extend(paths)
+        active["artifacts"] = list(dict.fromkeys(active["artifacts"]))[-32:]
+        active["updated_at"] = time.time()
+        active["last_tool"] = name
+        active["last_tool_success"] = bool(success)
+        active["next_action"] = "Review the tool result and continue the original task."
+        if error:
+            active["last_error"] = str(error)[:500]
+
+    async def _save_task_checkpoint_note(self) -> None:
+        active = self.task_state.get("active_task")
+        if not isinstance(active, Mapping):
+            return
+        note_text = json.dumps({
+            "goal": active.get("goal"),
+            "completed_steps": active.get("completed_steps", [])[-12:],
+            "artifacts": active.get("artifacts", [])[-16:],
+            "open_tasks": active.get("open_tasks", []),
+            "next_action": active.get("next_action"),
+        }, ensure_ascii=False, separators=(",", ":"))
+        existing = self.notes.search("", tags=["arc-active-task"], limit=1)
+        if existing:
+            self.notes.update(existing[0].id, content=note_text, priority=9)
+        else:
+            self.notes.add(note_text, tags=["arc-active-task", "checkpoint"], priority=9)
 
     async def compact(self, summary: Mapping[str, Any] | None = None, *, keep_recent_turns: int = 4,
                       max_summary_tokens: int = 512,
