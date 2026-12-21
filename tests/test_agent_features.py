@@ -1150,3 +1150,323 @@ def test_audio_transcription_forwards_selected_language_and_architecture(tmp_pat
     assert result.text == "Qwen, llama.cpp und Python."
     assert seen[0]["language"] == "de"
     assert seen[0]["architecture"] == "small-streaming"
+
+
+
+def test_active_task_compaction_keeps_tool_call_pairs_and_latest_cycle():
+    from arc_v2_inference_client.agent import _active_tool_compaction_plan
+
+    messages = [
+        {"role": "system", "content": "System instructions"},
+        {"role": "user", "content": "Build a website and verify it."},
+        {"role": "assistant", "tool_calls": [
+            {"id": "call-1", "type": "function", "function": {
+                "name": "write_file", "arguments": '{"path":"index.html"}'
+            }}
+        ]},
+        {"role": "tool", "tool_call_id": "call-1", "name": "write_file", "content": "index.html created"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "call-2", "type": "function", "function": {
+                "name": "write_file", "arguments": '{"path":"styles.css"}'
+            }}
+        ]},
+        {"role": "tool", "tool_call_id": "call-2", "name": "write_file", "content": "styles.css created"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "call-3", "type": "function", "function": {
+                "name": "run_command", "arguments": '{"command":"npm test"}'
+            }}
+        ]},
+        {"role": "tool", "tool_call_id": "call-3", "name": "run_command", "content": "tests passed"},
+    ]
+    plan = _active_tool_compaction_plan(
+        messages,
+        {"active_task": {
+            "goal": "Build a website and verify it.",
+            "completed_steps": ["write_file · index.html · success", "write_file · styles.css · success"],
+            "open_tasks": ["Capture a browser screenshot"],
+            "next_action": "Start the browser and inspect the page.",
+        }},
+        [
+            {"name": "write_file", "arguments": {"path": "index.html"}, "success": True},
+            {"name": "write_file", "arguments": {"path": "styles.css"}, "success": True},
+        ],
+        keep_recent_cycles=1,
+    )
+
+    assert plan is not None
+    retained = plan["messages"]
+    assert retained[0]["role"] == "system"
+    assert any(item.get("role") == "user" and "Build a website" in item.get("content", "") for item in retained)
+    assistant_calls = [
+        call["id"]
+        for item in retained if item.get("role") == "assistant"
+        for call in item.get("tool_calls", [])
+    ]
+    tool_results = [item.get("tool_call_id") for item in retained if item.get("role") == "tool"]
+    assert assistant_calls == ["call-3"]
+    assert tool_results == ["call-3"]
+    assert "Capture a browser screenshot" in plan["summary"]["open_tasks"]
+    assert plan["summary"]["summary_source"] == "deterministic_active_task_checkpoint"
+
+
+def test_adaptive_context_output_budget_reserves_room_for_large_tool_prompts():
+    from types import SimpleNamespace
+    from arc_v2_inference_client.agent import _adapt_context_output_budget
+
+    check = SimpleNamespace(
+        prompt_tokens=11_135,
+        context_window=16_384,
+        max_output_tokens=8_960,
+        safety_margin_tokens=128,
+    )
+    request = {"max_output_tokens": 2_048, "max_tool_call_tokens": 8_192}
+    adjusted = _adapt_context_output_budget(check, request, request, has_tools=True)
+
+    assert adjusted is not None
+    assert request["max_tool_call_tokens"] == 4_097
+    assert adjusted["effective_tokens"] + adjusted["reasoning_tokens"] + adjusted["headroom_tokens"] <= adjusted["available_tokens"]
+
+
+def test_agent_reset_releases_context_and_clears_task_scoped_state(tmp_path):
+    class FakeContext:
+        id = "ctx-reset-new-session"
+        client_id = "client-reset"
+        released = False
+
+        def release(self):
+            self.released = True
+            return {"released": True}
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))) as client:
+        agent = client.agent(instructions="Keep the task safe.")
+        context = FakeContext()
+        agent.attach_runtime_context(context)
+        old_client_id = agent.client_id
+        agent.task_state["active_task"] = {"goal": "Old task"}
+        agent.summary = {"goal": "Old task"}
+        agent.notes.add("Old task checkpoint", tags=["arc-active-task"], priority=9)
+        agent.tool_events.append({"name": "write_file", "success": True})
+
+        agent.reset()
+
+    assert context.released is True
+    assert agent.runtime_context is None
+    assert agent.client_id != old_client_id
+    assert agent.task_state == {}
+    assert agent.summary is None
+    assert agent.notes.serialize()["notes"] == []
+    assert agent.tool_events == []
+
+
+
+def test_agent_rechecks_context_before_each_tool_loop_iteration(tmp_path):
+    calls = []
+    preflights = []
+
+    @tool
+    def record_step(name: str) -> str:
+        calls.append(name)
+        return f"completed {name}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={})
+        index = sum(1 for item in calls if item.startswith("model-request"))
+        # Count model requests independently from tool execution.
+        body = json.loads(request.content)
+        request_index = len([item for item in calls if item.startswith("request-")])
+        calls.append(f"request-{request_index + 1}")
+        model_turn = request_index + 1
+        if model_turn <= 2:
+            name = f"step-{model_turn}"
+            return httpx.Response(200, json={
+                "id": f"tool-{model_turn}",
+                "choices": [{
+                    "message": {
+                        "role": "assistant", "content": None,
+                        "tool_calls": [{
+                            "id": f"call-{model_turn}", "type": "function",
+                            "function": {
+                                "name": "record_step",
+                                "arguments": json.dumps({"name": name}),
+                            },
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {},
+            })
+        return httpx.Response(200, json={
+            "id": "final",
+            "choices": [{
+                "message": {"role": "assistant", "content": "Task completed."},
+                "finish_reason": "stop",
+            }],
+            "usage": {},
+        })
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(
+            instructions="Use the provided tool.",
+            tools=[record_step],
+            memory=False,
+            enable_notes=True,
+            max_iterations=4,
+        )
+        def observed_preflight(params=None):
+            preflights.append(len(agent.messages))
+            return False
+
+        agent._preflight_context = observed_preflight
+        result = agent.run("Complete two independent steps and verify them.")
+
+    assert result.text == "Task completed."
+    assert calls.count("request-1") == 1
+    assert calls.count("request-2") == 1
+    assert calls.count("request-3") == 1
+    assert calls.count("step-1") == 1
+    assert calls.count("step-2") == 1
+    assert len(preflights) == 3  # once before the request, then after each tool cycle
+    active = agent.task_state["active_task"]
+    assert active["status"] == "completed"
+    assert len(active["completed_steps"]) == 2
+
+
+def test_open_session_releases_persisted_runtime_context(tmp_path):
+    requests = []
+    context_id = "ctx-" + ("a" * 32)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"released": True})
+
+    class StoredSession:
+        def open(self, session_id):
+            return {
+                "schema_version": 1,
+                "session_id": session_id,
+                "messages": [
+                    {"role": "system", "content": "Keep the task safe."},
+                    {"role": "user", "content": "Previous session"},
+                ],
+                "runtime_context": {
+                    "context_id": context_id,
+                    "client_id": "client-from-previous-process",
+                    "session_id": session_id,
+                },
+            }
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(instructions="Keep the task safe.", memory=False)
+        agent.session_store = StoredSession()
+        agent.open_session("previous-session")
+
+    assert len(requests) == 1
+    assert requests[0].method == "DELETE"
+    assert requests[0].url.path.endswith(f"/runtime/contexts/{context_id}")
+    assert requests[0].headers["X-ARC-Client-ID"] == "client-from-previous-process"
+    assert agent.runtime_context is None
+
+
+
+def test_preflight_compacts_a_long_single_user_turn_and_keeps_recent_tool_cycle(tmp_path):
+    checks = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            checks.append(json.loads(request.content))
+            if len(checks) == 1:
+                return httpx.Response(200, json={
+                    "prompt_tokens": 3600, "max_output_tokens": 1024,
+                    "safety_margin_tokens": 64, "context_window": 4096,
+                    "remaining_tokens": 0, "fits": False,
+                })
+            if len(checks) == 2:
+                return httpx.Response(200, json={
+                    "prompt_tokens": 3600, "max_output_tokens": 256,
+                    "safety_margin_tokens": 64, "context_window": 4096,
+                    "remaining_tokens": 176, "fits": True,
+                })
+            if len(checks) == 3:
+                return httpx.Response(200, json={
+                    "prompt_tokens": 4000, "max_output_tokens": 256,
+                    "safety_margin_tokens": 64, "context_window": 4096,
+                    "remaining_tokens": 0, "fits": False,
+                })
+            return httpx.Response(200, json={
+                "prompt_tokens": 1700, "max_output_tokens": 256,
+                "safety_margin_tokens": 64, "context_window": 4096,
+                "remaining_tokens": 2064, "fits": True,
+            })
+        return httpx.Response(200, json={
+            "id": "unused-summary",
+            "choices": [{
+                "message": {"role": "assistant", "content": "{}"},
+                "finish_reason": "stop",
+            }],
+            "usage": {},
+        })
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(
+            instructions="Build and verify the requested website.",
+            memory=False,
+            enable_notes=True,
+            context_limit=4096,
+            max_tool_call_tokens=1024,
+            compaction_enabled=True,
+            compaction_threshold=0.70,
+            compaction_recent_turns=4,
+        )
+        agent._messages.extend([
+            {"role": "user", "content": "Build a responsive website and verify it."},
+            {"role": "assistant", "tool_calls": [
+                {"id": "cycle-1", "type": "function", "function": {
+                    "name": "write_file", "arguments": '{"path":"index.html"}'
+                }}
+            ]},
+            {"role": "tool", "tool_call_id": "cycle-1", "name": "write_file", "content": "index.html created"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "cycle-2", "type": "function", "function": {
+                    "name": "write_file", "arguments": '{"path":"styles.css"}'
+                }}
+            ]},
+            {"role": "tool", "tool_call_id": "cycle-2", "name": "write_file", "content": "styles.css created"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "cycle-3", "type": "function", "function": {
+                    "name": "run_command", "arguments": '{"command":"npm test"}'
+                }}
+            ]},
+            {"role": "tool", "tool_call_id": "cycle-3", "name": "run_command", "content": "tests passed"},
+        ])
+        agent.task_state["active_task"] = {
+            "goal": "Build a responsive website and verify it.",
+            "status": "running",
+            "completed_steps": ["Created index.html", "Created styles.css"],
+            "open_tasks": ["Capture a browser screenshot"],
+            "next_action": "Start the browser and inspect the page.",
+        }
+        agent.tool_events.extend([
+            {"name": "write_file", "arguments": {"path": "index.html"}, "success": True},
+            {"name": "write_file", "arguments": {"path": "styles.css"}, "success": True},
+        ])
+
+        reseeded = agent._preflight_context({"max_tool_call_tokens": 1024, "context_limit": 4096})
+
+    assert reseeded is False  # no retained Runtime context was attached
+    assert len(checks) == 4  # original, adjusted reserve, then two compaction candidates
+    assert agent.summary is not None
+    assert agent.summary["summary_source"] == "deterministic_active_task_checkpoint"
+    calls = [
+        call["id"]
+        for message in agent.messages if message.get("role") == "assistant"
+        for call in message.get("tool_calls", [])
+    ]
+    tool_ids = [message.get("tool_call_id") for message in agent.messages if message.get("role") == "tool"]
+    assert calls == ["cycle-3"]
+    assert tool_ids == ["cycle-3"]
+    assert "Capture a browser screenshot" in agent.summary["open_tasks"]
+    assert agent.archived_transcripts
+    assert agent.notes.search("", tags=["arc-active-task"], limit=1)
