@@ -626,7 +626,7 @@ def _adapt_context_output_budget(
     }
 
 
-def _message_text(value: Any, *, limit: int = 1200) -> str
+def _message_text(value: Any, *, limit: int = 1200) -> str:
     if isinstance(value, str):
         return value[:limit]
     if isinstance(value, list):
