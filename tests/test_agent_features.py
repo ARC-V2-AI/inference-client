@@ -1312,8 +1312,6 @@ def test_agent_rechecks_context_before_each_tool_loop_iteration(tmp_path):
             enable_notes=True,
             max_iterations=4,
         )
-        original_preflight = agent._preflight_context
-
         def observed_preflight(params=None):
             preflights.append(len(agent.messages))
             return False
@@ -1367,3 +1365,95 @@ def test_open_session_releases_persisted_runtime_context(tmp_path):
     assert requests[0].url.path.endswith(f"/runtime/contexts/{context_id}")
     assert requests[0].headers["X-ARC-Client-ID"] == "client-from-previous-process"
     assert agent.runtime_context is None
+
+
+
+def test_preflight_compacts_a_long_single_user_turn_and_keeps_recent_tool_cycle(tmp_path):
+    checks = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/context/inspect"):
+            checks.append(json.loads(request.content))
+            if len(checks) == 1:
+                return httpx.Response(200, json={
+                    "prompt_tokens": 3600, "max_output_tokens": 1024,
+                    "safety_margin_tokens": 64, "context_window": 4096,
+                    "remaining_tokens": 0, "fits": False,
+                })
+            return httpx.Response(200, json={
+                "prompt_tokens": 1700, "max_output_tokens": 1024,
+                "safety_margin_tokens": 64, "context_window": 4096,
+                "remaining_tokens": 1300, "fits": True,
+            })
+        return httpx.Response(200, json={
+            "id": "unused-summary",
+            "choices": [{
+                "message": {"role": "assistant", "content": "{}"},
+                "finish_reason": "stop",
+            }],
+            "usage": {},
+        })
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(
+            instructions="Build and verify the requested website.",
+            memory=False,
+            enable_notes=True,
+            context_limit=4096,
+            max_tool_call_tokens=1024,
+            compaction_enabled=True,
+            compaction_threshold=0.70,
+            compaction_recent_turns=4,
+        )
+        agent._messages.extend([
+            {"role": "user", "content": "Build a responsive website and verify it."},
+            {"role": "assistant", "tool_calls": [
+                {"id": "cycle-1", "type": "function", "function": {
+                    "name": "write_file", "arguments": '{"path":"index.html"}'
+                }}
+            ]},
+            {"role": "tool", "tool_call_id": "cycle-1", "name": "write_file", "content": "index.html created"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "cycle-2", "type": "function", "function": {
+                    "name": "write_file", "arguments": '{"path":"styles.css"}'
+                }}
+            ]},
+            {"role": "tool", "tool_call_id": "cycle-2", "name": "write_file", "content": "styles.css created"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "cycle-3", "type": "function", "function": {
+                    "name": "run_command", "arguments": '{"command":"npm test"}'
+                }}
+            ]},
+            {"role": "tool", "tool_call_id": "cycle-3", "name": "run_command", "content": "tests passed"},
+        ])
+        agent.task_state["active_task"] = {
+            "goal": "Build a responsive website and verify it.",
+            "status": "running",
+            "completed_steps": ["Created index.html", "Created styles.css"],
+            "open_tasks": ["Capture a browser screenshot"],
+            "next_action": "Start the browser and inspect the page.",
+        }
+        agent.tool_events.extend([
+            {"name": "write_file", "arguments": {"path": "index.html"}, "success": True},
+            {"name": "write_file", "arguments": {"path": "styles.css"}, "success": True},
+        ])
+
+        reseeded = agent._preflight_context({"max_tool_call_tokens": 1024, "context_limit": 4096})
+
+    assert reseeded is False  # no retained Runtime context was attached
+    assert len(checks) == 2  # original transcript and compacted candidate
+    assert agent.summary is not None
+    assert agent.summary["summary_source"] == "deterministic_active_task_checkpoint"
+    calls = [
+        call["id"]
+        for message in agent.messages if message.get("role") == "assistant"
+        for call in message.get("tool_calls", [])
+    ]
+    tool_ids = [message.get("tool_call_id") for message in agent.messages if message.get("role") == "tool"]
+    assert calls == ["cycle-3"]
+    assert tool_ids == ["cycle-3"]
+    assert "Capture a browser screenshot" in agent.summary["open_tasks"]
+    assert agent.archived_transcripts
+    assert agent.notes.search("", tags=["arc-active-task"], limit=1)
