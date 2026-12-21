@@ -249,3 +249,23 @@ sequence is active in Runtime at a time.
 `create_runtime_context()` seeds the complete local transcript once and clears
 the pending-message delta queue, avoiding duplicate turns on the first retained
 context request.
+
+
+## Just-in-time tool surfaces
+
+An agent can keep a complete local tool registry while exposing only the capabilities
+needed for the current phase. Hidden tools are omitted from both native tool schemas
+and programmatic-tool registries, and a model call to a hidden tool is rejected.
+
+```python
+agent = client.agent(tools=[read_file, write_file, browser_inspect])
+agent.set_available_tools(["read_file", "write_file"])
+# Later, when verification begins:
+agent.enable_tools(["browser_inspect"])
+# After the phase:
+agent.disable_tools(["browser_inspect"])
+```
+
+The registry is not deleted when a tool is hidden. This keeps capability activation
+cheap and local to the harness; it does not add a catalogue or instructions to the
+model context.
