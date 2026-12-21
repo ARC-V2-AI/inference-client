@@ -982,17 +982,17 @@ def _task_retry_blocker(
     tracker = active.get("failure_tracker", {})
     if not isinstance(tracker, Mapping):
         return None
-    blocked = [item for item in tracker.values()
-               if isinstance(item, Mapping) and item.get("family") == family
-               and int(item.get("count", 0) or 0) >= 2]
-    if not blocked:
+    latest = tracker.get(family)
+    if not isinstance(latest, Mapping) or int(latest.get("count", 0) or 0) < 2:
         return None
-    latest = max(blocked, key=lambda item: float(item.get("last_failed_at", 0) or 0))
-    reason = str(latest.get("reason") or "The same operation failed repeatedly.")
+    reason = str(latest.get("reason") or "The same operation family failed repeatedly.")
+    causes = list(latest.get("causes") or [])
+    cause_summary = ", ".join(str(item.get("cause", "")) for item in causes[-3:] if isinstance(item, Mapping))
     return {
         "ok": False, "blocked": True,
-        "message": f"Task Focus Guard blocked another retry of '{family}': {reason}",
-        "next_step": "Do not repeat this operation. Change a prerequisite, inspect a different path, or report the blocker.",
+        "message": f"Task Focus Guard blocked '{family}' after {latest.get('count')} failed attempts: {reason}",
+        "failure_causes": cause_summary,
+        "next_step": "Do not retry this operation family. Ask the user for the missing capability or choose a genuinely different path.",
         "failure_count": int(latest.get("count", 2) or 2),
     }
 
@@ -1026,22 +1026,23 @@ def _record_task_tool_result_state(
     if success:
         family = _task_operation_family(name, arguments)
         tracker = active.setdefault("failure_tracker", {})
-        for key in list(tracker):
-            item = tracker.get(key)
-            if isinstance(item, Mapping) and item.get("family") == family:
-                tracker.pop(key, None)
+        tracker.pop(family, None)
         active["focus_guard"] = {"status": "clear", "last_recovered_family": family}
         active["next_action"] = "Review the verified tool result and continue the original task."
         return None
     reason = str(error or "Tool reported failure")[:500]
     family = _task_operation_family(name, arguments)
     cause = str(_tool_loop_failure_cause(name, arguments, result) or "tool-reported-failure")[:180]
-    key = hashlib.sha256(f"{family}:{cause}".encode("utf-8")).hexdigest()[:20]
     tracker = active.setdefault("failure_tracker", {})
-    previous = tracker.get(key, {})
+    previous = tracker.get(family, {})
     count = int(previous.get("count", 0) or 0) + 1 if isinstance(previous, Mapping) else 1
-    tracker[key] = {"family": family[:180], "cause": cause, "count": count,
-                    "reason": reason, "last_failed_at": time.time()}
+    causes = list(previous.get("causes") or []) if isinstance(previous, Mapping) else []
+    causes.append({"cause": cause, "reason": reason, "timestamp": time.time()})
+    tracker[family] = {
+        "family": family[:180], "count": count,
+        "causes": causes[-8:], "reason": reason,
+        "last_failed_at": time.time(),
+    }
     failures = active.setdefault("failed_attempts", [])
     failures.append({"tool": str(name)[:120], "family": family[:180],
                      "cause": cause, "reason": reason, "artifacts": paths,
