@@ -353,12 +353,12 @@ def _tool_loop_family(name: str, arguments: Mapping[str, Any]) -> str:
     if name in {"run_command", "start_process"}:
         command = str(arguments.get("command") or arguments.get("argv") or arguments.get("script") or "").casefold()
         if re.search(
-            r"playwright|chromium|google-chrome|http\\.server|vite|next dev|npm run dev|"
-            r"yarn dev|pnpm dev|localhost:\\d{2,5}",
+            r"playwright|chromium|google-chrome|http[.]server|vite|next dev|npm run dev|"
+            r"yarn dev|pnpm dev|localhost:[0-9]{2,5}",
             command,
         ):
             return "browser-preview"
-        if re.search(r"pip(?:3(?:\\.\\d+)?)?\\s+install\\b.*(?:playwright|selenium)", command):
+        if re.search(r"pip(?:3(?:[.][0-9]+)?)?[ ]+install[ ]+.*(?:playwright|selenium)", command):
             return "browser-preview"
     return _tool_loop_action_key(name, arguments)
 
@@ -402,7 +402,7 @@ def _tool_loop_failure_cause(name: str, arguments: Mapping[str, Any], result: An
         ("fontconfig", r"fontconfig[^\n]*(?:error|failed)|error.*fontconfig"),
         ("timeout", r"timed out|timeout|timed_out"),
         ("permission", r"permission denied|operation not permitted|access denied"),
-        ("missing-dependency", r"no module named|command not found|no such file or directory|playwright[^\\n]*(?:not available|not installed|missing)|(?:browser|chromium)[^\\n]*(?:not available|not installed|missing)"),
+        "missing-dependency", r"no module named|command not found|no such file or directory|playwright.{0,160}(?:not available|not installed|missing)|(?:browser|chromium).{0,160}(?:not available|not installed|missing)")
     )
     for label, pattern in patterns:
         if re.search(pattern, output):
