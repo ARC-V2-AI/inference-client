@@ -346,6 +346,23 @@ def _tool_loop_action_key(name: str, arguments: Mapping[str, Any]) -> str:
     return f"{name}:{normalized}"
 
 
+def _tool_loop_family(name: str, arguments: Mapping[str, Any]) -> str:
+    """Group different operations that are just retries of one blocked capability."""
+    if name in {"browser_screenshot", "browser_inspect"}:
+        return "browser-preview"
+    if name in {"run_command", "start_process"}:
+        command = str(arguments.get("command") or arguments.get("argv") or arguments.get("script") or "").casefold()
+        if re.search(
+            r"playwright|chromium|google-chrome|http\\.server|vite|next dev|npm run dev|"
+            r"yarn dev|pnpm dev|localhost:\\d{2,5}",
+            command,
+        ):
+            return "browser-preview"
+        if re.search(r"pip(?:3(?:\\.\\d+)?)?\\s+install\\b.*(?:playwright|selenium)", command):
+            return "browser-preview"
+    return _tool_loop_action_key(name, arguments)
+
+
 def _tool_loop_failure_cause(name: str, arguments: Mapping[str, Any], result: Any) -> str | None:
     """Return a stable failure class, including pip failures hidden by shell pipes."""
     action = _tool_loop_action_key(name, arguments)
@@ -360,7 +377,7 @@ def _tool_loop_failure_cause(name: str, arguments: Mapping[str, Any], result: An
     if isinstance(value, Mapping):
         parts = [
             str(value.get(key) or "")
-            for key in ("message", "error", "stderr", "stdout", "detail")
+            for key in ("message", "error", "stderr", "stdout", "detail", "missing_dependency")
         ]
         failed = value.get("ok") is False or bool(value.get("timed_out"))
         exit_code = value.get("exit_code")
@@ -385,7 +402,7 @@ def _tool_loop_failure_cause(name: str, arguments: Mapping[str, Any], result: An
         ("fontconfig", r"fontconfig[^\n]*(?:error|failed)|error.*fontconfig"),
         ("timeout", r"timed out|timeout|timed_out"),
         ("permission", r"permission denied|operation not permitted|access denied"),
-        ("missing-dependency", r"no module named|command not found|no such file or directory"),
+        ("missing-dependency", r"no module named|command not found|no such file or directory|playwright[^\\n]*(?:not available|not installed|missing)|(?:browser|chromium)[^\\n]*(?:not available|not installed|missing)"),
     )
     for label, pattern in patterns:
         if re.search(pattern, output):
@@ -411,7 +428,12 @@ class _ToolLoopGuard:
             self._last_key = None
             self._repeats = 0
             return None
-        key = (_tool_loop_action_key(name, arguments), cause)
+        family = _tool_loop_family(name, arguments)
+        # Within a single capability family, two different failed attempts
+        # are still one blocked path. A successful operation always resets
+        # the guard, so this does not suppress genuine progress.
+        effective_cause = "browser-preview-failed" if family == "browser-preview" else cause
+        key = (family, effective_cause)
         if key == self._last_key:
             self._repeats += 1
         else:
@@ -422,17 +444,17 @@ class _ToolLoopGuard:
         return {
             "tool": name,
             "action": key[0][:240],
-            "cause": cause,
+            "cause": effective_cause,
             "repeated_failures": self._repeats,
         }
 
 
 def _tool_loop_error(detection: Mapping[str, Any]) -> AgentLoopError:
     return AgentLoopError(
-        "Agent stopped after detecting the same failed operation twice "
-        f"({detection.get('tool')}: {detection.get('cause')}). "
-        "The operation was not retried again. Change the underlying environment or "
-        "choose a genuinely different approach before continuing."
+        "Agent stopped after detecting repeated failures in one capability path "
+        f"({detection.get('action')}: {detection.get('cause')}). "
+        "The failed path was not retried again. Change the underlying environment, "
+        "activate a missing capability, ask the user, or choose a genuinely different approach."
     )
 
 
