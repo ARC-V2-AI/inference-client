@@ -596,10 +596,6 @@ def _adapt_context_output_budget(
         return None
     margin = int(getattr(check, "safety_margin_tokens", 0) or 0)
     reasoning = int(getattr(check, "reasoning_budget_tokens", 0) or 0)
-    available = int(window) - int(prompt) - margin
-    headroom = max(256, min(1024, int(window) // 64))
-    if available <= reasoning + 256:
-        return None
     key = "max_tool_call_tokens" if has_tools else "max_output_tokens"
     configured = int(
         request_overrides.get(key)
@@ -608,6 +604,15 @@ def _adapt_context_output_budget(
         or defaults.get("max_output_tokens")
         or 1024
     )
+    # Some Runtime versions report the combined output+reasoning reservation
+    # rather than a separate reasoning budget. Recover the difference so the
+    # client can never fit only the tool-call budget and still trigger a 413.
+    reported_reserved = int(getattr(check, "max_output_tokens", 0) or 0)
+    reasoning = max(reasoning, reported_reserved - configured, 0)
+    available = int(window) - int(prompt) - margin
+    headroom = max(256, min(1024, int(window) // 64))
+    if available <= reasoning + 256:
+        return None
     effective = min(configured, max(256, available - reasoning - headroom))
     if effective >= configured:
         return None
@@ -1038,6 +1043,7 @@ class Agent:
         """Discard local history and release retained Runtime/KV/task state."""
         context = self.runtime_context
         self.runtime_context = None
+        reset_warning = None
         if context is not None and not getattr(context, "released", False):
             try:
                 context.release()
@@ -1046,7 +1052,9 @@ class Agent:
                     "context_id": context.id, "reason": "agent_reset",
                 })
             except Exception as exc:
-                self.context_warning = f"Runtime context release during reset failed: {type(exc).__name__}: {exc}"
+                reset_warning = (
+                    f"Runtime context release during reset failed: {type(exc).__name__}: {exc}"
+                )
         self.client_id = f"client-{uuid.uuid4().hex}"
         self._messages = []
         self._pending_context_messages.clear()
@@ -1061,7 +1069,7 @@ class Agent:
         self.tool_events.clear()
         self.attachments.clear()
         self.notes.clear()
-        self.context_warning = None
+        self.context_warning = reset_warning
         self.memory_warning = None
         self._cancel_event.clear()
         self._cancelled = False
@@ -2537,12 +2545,16 @@ class AsyncAgent:
     async def areset(self) -> None:
         context = self.runtime_context
         self.runtime_context = None
+        reset_warning = None
         if context is not None and not getattr(context, "released", False):
             try:
                 await context.release()
             except Exception as exc:
-                self.context_warning = f"Runtime context release during reset failed: {type(exc).__name__}: {exc}"
+                reset_warning = (
+                    f"Runtime context release during reset failed: {type(exc).__name__}: {exc}"
+                )
         self.reset()
+        self.context_warning = reset_warning
 
     def export_state(self) -> dict[str, Any]:
         return {"schema_version": 1, "messages": self.messages, "title": self.title,
