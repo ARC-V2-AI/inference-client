@@ -693,7 +693,7 @@ def _active_tool_compaction_plan(
             + json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
         ),
     }
-    candidate = [*protected, *old_history[-2:], active[0], summary_message, *active[keep_start:]]
+    candidate = [*protected, summary_message, active[0], *active[keep_start:]]
     return {
         "messages": candidate,
         "summary": summary,
@@ -1297,7 +1297,54 @@ class Agent:
         ordinary = [item for item in self._messages if item.get("role") != "system"]
         user_positions = [i for i, item in enumerate(ordinary) if item.get("role") == "user"]
         if len(user_positions) <= keep_recent_turns:
-            return {"compacted": False, "reason": "transcript already within retention window"}
+            for keep_cycles in (2, 1, 0):
+                plan = _active_tool_compaction_plan(
+                    self._messages, self.task_state, self.tool_events,
+                    keep_recent_cycles=keep_cycles,
+                )
+                if plan is None:
+                    continue
+                check = self.client.context.check(
+                    plan["messages"], **self._context_check_kwargs(request_overrides)
+                )
+                if check.fits is False:
+                    continue
+                archive = self.session_store.archive_blob(
+                    json.dumps(self._messages, ensure_ascii=False, default=str).encode("utf-8"),
+                    suffix=".json",
+                )
+                self.archived_transcripts.append(archive)
+                self._messages = plan["messages"]
+                self.summary = plan["summary"]
+                active = self.task_state.setdefault("active_task", {})
+                active["checkpoint"] = copy.deepcopy(plan["checkpoint"])
+                active["compactions"] = int(active.get("compactions", 0)) + 1
+                active["updated_at"] = time.time()
+                self.summary_versions.append({
+                    "version": len(self.summary_versions) + 1,
+                    "created_at": AgentEvent("summary_compaction").timestamp,
+                    "summary": copy.deepcopy(plan["summary"]),
+                })
+                self._save_task_checkpoint_note()
+                if self.session_id:
+                    self.save()
+                self._emit_local_event("context_compaction_completed", {
+                    "stage": "context", "status": "completed",
+                    "strategy": "active_task_checkpoint",
+                    "archived_messages": plan["archived_messages"],
+                    "retained_messages": plan["retained_messages"],
+                    "prompt_tokens": check.prompt_tokens,
+                    "context_window": check.context_window,
+                    "summary_source": "deterministic_active_task_checkpoint",
+                })
+                return {
+                    "compacted": True, "strategy": "active_task_checkpoint",
+                    "archived_messages": plan["archived_messages"],
+                    "retained_messages": plan["retained_messages"],
+                    "archive": archive, "prompt_tokens": check.prompt_tokens,
+                    "fits": check.fits,
+                }
+            return {"compacted": False, "reason": "no complete old tool cycles can be compacted"}
         cut = user_positions[-keep_recent_turns]
         old_messages, recent = ordinary[:cut], ordinary[cut:]
         if summary is None:
@@ -2525,7 +2572,55 @@ class AsyncAgent:
         ordinary = [item for item in self._messages if item.get("role") != "system"]
         user_positions = [i for i, item in enumerate(ordinary) if item.get("role") == "user"]
         if len(user_positions) <= keep_recent_turns:
-            return {"compacted": False, "reason": "transcript already within retention window"}
+            for keep_cycles in (2, 1, 0):
+                plan = _active_tool_compaction_plan(
+                    self._messages, self.task_state, self.tool_events,
+                    keep_recent_cycles=keep_cycles,
+                )
+                if plan is None:
+                    continue
+                check = await self.client.context.check(
+                    plan["messages"], **self._context_check_kwargs(request_overrides)
+                )
+                if check.fits is False:
+                    continue
+                archive = await asyncio.to_thread(
+                    self.session_store.sync_store.archive_blob,
+                    json.dumps(self._messages, ensure_ascii=False, default=str).encode("utf-8"),
+                    suffix=".json",
+                )
+                self.archived_transcripts.append(archive)
+                self._messages = plan["messages"]
+                self.summary = plan["summary"]
+                active = self.task_state.setdefault("active_task", {})
+                active["checkpoint"] = copy.deepcopy(plan["checkpoint"])
+                active["compactions"] = int(active.get("compactions", 0)) + 1
+                active["updated_at"] = time.time()
+                self.summary_versions.append({
+                    "version": len(self.summary_versions) + 1,
+                    "created_at": AgentEvent("summary_compaction").timestamp,
+                    "summary": copy.deepcopy(plan["summary"]),
+                })
+                await self._save_task_checkpoint_note()
+                if self.session_id:
+                    await self.save()
+                self._emit_local_event("context_compaction_completed", {
+                    "stage": "context", "status": "completed",
+                    "strategy": "active_task_checkpoint",
+                    "archived_messages": plan["archived_messages"],
+                    "retained_messages": plan["retained_messages"],
+                    "prompt_tokens": check.prompt_tokens,
+                    "context_window": check.context_window,
+                    "summary_source": "deterministic_active_task_checkpoint",
+                })
+                return {
+                    "compacted": True, "strategy": "active_task_checkpoint",
+                    "archived_messages": plan["archived_messages"],
+                    "retained_messages": plan["retained_messages"],
+                    "archive": archive, "prompt_tokens": check.prompt_tokens,
+                    "fits": check.fits,
+                }
+            return {"compacted": False, "reason": "no complete old tool cycles can be compacted"}
         cut = user_positions[-keep_recent_turns]
         old_messages, recent = ordinary[:cut], ordinary[cut:]
         if summary is None:
