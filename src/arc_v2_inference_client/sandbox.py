@@ -88,6 +88,8 @@ _RESERVED_ENV = {
     "PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH",
     "PYTHONHOME", "BASH_ENV", "ENV",
 }
+_SANDBOX_STATE_DIR = ".arc-sandbox"
+_PIP_CACHE_MAX_BYTES = 512 * 1024 * 1024
 
 
 class Sandbox:
@@ -115,6 +117,7 @@ class Sandbox:
         self.workspace.mkdir(parents=True, exist_ok=True)
         if not self.workspace.is_dir():
             raise SandboxConfigurationError("workspace must be a directory")
+        self._prepare_package_environment()
         self.limits = limits or SandboxLimits()
         self.bwrap_path = bwrap_path or shutil.which("bwrap")
         if not self.bwrap_path:
@@ -131,6 +134,64 @@ class Sandbox:
         self._processes: dict[str, _ProcessRecord] = {}
         self._lock = threading.RLock()
         self._closed = False
+
+    def _prepare_package_environment(self) -> None:
+        """Create persistent, workspace-scoped locations for pip and Python user installs."""
+        state_dir = self.workspace / _SANDBOX_STATE_DIR
+        resolved = state_dir.resolve()
+        if not resolved.is_relative_to(self.workspace):
+            raise SandboxConfigurationError(
+                "The sandbox state directory must remain inside the selected workspace."
+            )
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state_dir.chmod(0o700)
+        self.state_dir = state_dir
+        self.home_dir = state_dir / "home"
+        self.python_user_base = state_dir / "python"
+        self.pip_cache_dir = state_dir / "pip-cache"
+        self.temp_path = state_dir / "tmp"
+        for directory in (
+            self.home_dir, self.python_user_base, self.pip_cache_dir, self.temp_path,
+        ):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            resolved_directory = directory.resolve()
+            if not resolved_directory.is_relative_to(self.workspace):
+                raise SandboxConfigurationError(
+                    f"Sandbox directory escaped workspace: {directory.name}"
+                )
+            directory.chmod(0o700)
+        # Cache is disposable. Keep installed packages, but reclaim a runaway
+        # download/build cache automatically instead of deleting the environment.
+        if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
+            self.clear_package_cache()
+
+    @staticmethod
+    def _directory_size(path: Path) -> int:
+        total = 0
+        for root, dirs, files in os.walk(path, followlinks=False):
+            dirs[:] = [name for name in dirs if not (Path(root) / name).is_symlink()]
+            for name in files:
+                candidate = Path(root) / name
+                try:
+                    if not candidate.is_symlink():
+                        total += candidate.stat().st_size
+                except OSError:
+                    continue
+        return total
+
+    def clear_package_cache(self) -> dict[str, int | str]:
+        """Clear only pip's download/build cache; installed user packages are preserved."""
+        before = self._directory_size(self.pip_cache_dir) if self.pip_cache_dir.exists() else 0
+        if self.pip_cache_dir.exists():
+            shutil.rmtree(self.pip_cache_dir)
+        self.pip_cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return {
+            "cache_cleared": True,
+            "bytes_freed": before,
+            "cache_bytes": self._directory_size(self.pip_cache_dir),
+            "installed_packages_preserved": True,
+            "path": f"/workspace/{_SANDBOX_STATE_DIR}/pip-cache",
+        }
 
     @staticmethod
     def _validate_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -156,6 +217,14 @@ class Sandbox:
                 "backend": "bubblewrap",
                 "workspace": str(self.workspace),
                 "network": "shared with host" if self.share_network else "disabled",
+                "package_environment": {
+                    "path": f"/workspace/{_SANDBOX_STATE_DIR}/python",
+                    "persistent": True,
+                    "pip_user_install": True,
+                    "installed_bytes": self._directory_size(self.python_user_base),
+                    "pip_cache_bytes": self._directory_size(self.pip_cache_dir),
+                    "pip_cache_limit_bytes": _PIP_CACHE_MAX_BYTES,
+                },
                 "active_processes": sum(
                     1 for record in self._processes.values()
                     if record.process.poll() is None
@@ -260,8 +329,17 @@ class Sandbox:
             "--bind", str(self.workspace), "/workspace",
             "--chdir", "/workspace" if guest_cwd == "." else f"/workspace/{guest_cwd}",
             "--clearenv",
-            "--setenv", "HOME", "/tmp",
-            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            # Keep each bwrap invocation isolated while persisting Python user
+            # packages and pip's cache inside the selected workspace.
+            "--setenv", "HOME", f"/workspace/{_SANDBOX_STATE_DIR}/home",
+            "--setenv", "TMPDIR", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
+            "--setenv", "TMP", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
+            "--setenv", "TEMP", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
+            "--setenv", "PYTHONUSERBASE", f"/workspace/{_SANDBOX_STATE_DIR}/python",
+            "--setenv", "PIP_USER", "1",
+            "--setenv", "PIP_CACHE_DIR", f"/workspace/{_SANDBOX_STATE_DIR}/pip-cache",
+            "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1",
+            "--setenv", "PATH", f"/workspace/{_SANDBOX_STATE_DIR}/python/bin:/usr/local/bin:/usr/bin:/bin",
             "--setenv", "LANG", "C.UTF-8",
         ]
         if self.share_network:
