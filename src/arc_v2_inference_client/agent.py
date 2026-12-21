@@ -1101,7 +1101,11 @@ class Agent:
         self.attachments: list[dict[str, Any]] = []
         self._pending_context_messages: list[dict[str, Any]] = []
         self.tools: dict[str, Tool] = {}
+        # The registry is stable; only the selected surface is sent to the model.
+        # None preserves the backwards-compatible behavior of exposing every tool.
+        self._available_tool_names: set[str] | None = None
         self._messages: list[dict[str, Any]] = []
+
         if self.instructions:
             self._messages.append({"role": "system", "content": self.instructions})
         self.last_result: AgentResult | None = None
@@ -1149,6 +1153,48 @@ class Agent:
     def flush_events(self) -> None:
         """Wait for queued progress callbacks to finish."""
         flush_agent_events()
+
+    @property
+    def available_tools(self) -> dict[str, Tool]:
+        """Tools currently advertised to and executable by the model."""
+        if self._available_tool_names is None:
+            return dict(self.tools)
+        return {
+            name: spec for name, spec in self.tools.items()
+            if name in self._available_tool_names
+        }
+
+    @property
+    def available_tool_names(self) -> tuple[str, ...]:
+        """Current tool surface in registry order."""
+        return tuple(self.available_tools)
+
+    def set_available_tools(self, names: Iterable[str]) -> None:
+        """Replace the model-visible tool surface without deleting registered tools.
+
+        Tool functions stay in the local registry, but hidden tools are omitted
+        from request schemas and cannot be invoked by the model until enabled.
+        This lets a harness expose capabilities just in time with no extra model
+        prompt describing the entire tool catalogue.
+        """
+        selected = {str(name) for name in names}
+        unknown = selected.difference(self.tools)
+        if unknown:
+            raise ValueError("Unknown tools: " + ", ".join(sorted(unknown)))
+        self._available_tool_names = selected
+        self._emit_local_event("tool_surface_changed", {
+            "stage": "capabilities", "status": "completed",
+            "available_tools": list(self.available_tool_names),
+        })
+
+    def enable_tools(self, names: Iterable[str]) -> None:
+        """Add registered tools to the current model-visible surface."""
+        self.set_available_tools((*self.available_tool_names, *tuple(names)))
+
+    def disable_tools(self, names: Iterable[str]) -> None:
+        """Remove tools from the current model-visible surface."""
+        disabled = {str(name) for name in names}
+        self.set_available_tools(name for name in self.available_tool_names if name not in disabled)
 
     def add_tools(self, tools: Iterable[Any]) -> None:
         for value in tools:
@@ -1405,7 +1451,7 @@ class Agent:
                            "context_overflow", "reasoning_effort", "temperature",
                            "top_p", "top_k", "min_p"}
             })
-        definitions = [spec.definition() for spec in self.tools.values()]
+        definitions = [spec.definition() for spec in self.available_tools.values()]
         return {
             "tools": definitions,
             "tool_choice": self.tool_choice if definitions else None,
@@ -1890,7 +1936,7 @@ class Agent:
         try:
             check = self.client.context.check(self._messages, **self._context_check_kwargs(request_overrides))
             adjusted = _adapt_context_output_budget(
-                check, request_overrides, self.defaults, has_tools=bool(self.tools)
+                check, request_overrides, self.defaults, has_tools=bool(self.available_tools)
             )
             if adjusted:
                 self._emit_local_event("context_budget_adjusted", {
@@ -2052,7 +2098,7 @@ class Agent:
         self._pending_context_messages = []
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
-        tool_definitions = [spec.definition() for spec in self.tools.values()]
+        tool_definitions = [spec.definition() for spec in self.available_tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
@@ -2143,7 +2189,7 @@ class Agent:
                         self.save()
                 return result
             tool_messages = _tool_messages(
-                response.tool_calls, self.tools, error_mode=self.tool_error_mode,
+                response.tool_calls, self.available_tools, error_mode=self.tool_error_mode,
                 trace=trace_events, include_trace=trace, iteration=iteration,
             )
             tool_messages = self._archive_tool_messages(tool_messages)
@@ -2204,7 +2250,7 @@ class Agent:
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
         self._messages.append(user_message)
         self._preflight_context()
-        registry = {name: spec.parameters for name, spec in self.tools.items()}
+        registry = {name: spec.parameters for name, spec in self.available_tools.items()}
         protocol = (
             "You are writing a deterministic ARC Python tool program. Return exactly one "
             "complete fenced Python block and no prose. If no registered tool is needed, "
@@ -2248,7 +2294,7 @@ class Agent:
         executor = None
         if fallback_reason is None:
             executor = self.client.python_tool_executor(
-                self.tools.values(), max_steps=max_steps,
+                self.available_tools.values(), max_steps=max_steps,
                 max_iterations=max_program_iterations, timeout_s=timeout_s,
             )
             try:
@@ -2357,7 +2403,7 @@ class Agent:
             else self._pending_context_messages + [user_message]
         )
         self._pending_context_messages = []
-        tool_definitions = [spec.definition() for spec in self.tools.values()]
+        tool_definitions = [spec.definition() for spec in self.available_tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
@@ -2473,7 +2519,7 @@ class Agent:
             try:
                 tool_results = _tool_messages(
                     response.tool_calls,
-                    self.tools,
+                    self.available_tools,
                     error_mode=self.tool_error_mode,
                     trace=trace_events,
                     include_trace=trace,
@@ -2616,7 +2662,11 @@ class AsyncAgent:
         self.attachments: list[dict[str, Any]] = []
         self._pending_context_messages: list[dict[str, Any]] = []
         self.tools: dict[str, Tool] = {}
+        # The registry is stable; only the selected surface is sent to the model.
+        # None preserves the backwards-compatible behavior of exposing every tool.
+        self._available_tool_names: set[str] | None = None
         self._messages: list[dict[str, Any]] = []
+
         if self.instructions:
             self._messages.append({"role": "system", "content": self.instructions})
         self.last_result: AgentResult | None = None
@@ -2648,6 +2698,48 @@ class AsyncAgent:
         if _ASYNC_RUNTIME_EVENT_TASKS:
             await asyncio.gather(*list(_ASYNC_RUNTIME_EVENT_TASKS), return_exceptions=True)
         await asyncio.to_thread(flush_agent_events)
+
+    @property
+    def available_tools(self) -> dict[str, Tool]:
+        """Tools currently advertised to and executable by the model."""
+        if self._available_tool_names is None:
+            return dict(self.tools)
+        return {
+            name: spec for name, spec in self.tools.items()
+            if name in self._available_tool_names
+        }
+
+    @property
+    def available_tool_names(self) -> tuple[str, ...]:
+        """Current tool surface in registry order."""
+        return tuple(self.available_tools)
+
+    def set_available_tools(self, names: Iterable[str]) -> None:
+        """Replace the model-visible tool surface without deleting registered tools.
+
+        Tool functions stay in the local registry, but hidden tools are omitted
+        from request schemas and cannot be invoked by the model until enabled.
+        This lets a harness expose capabilities just in time with no extra model
+        prompt describing the entire tool catalogue.
+        """
+        selected = {str(name) for name in names}
+        unknown = selected.difference(self.tools)
+        if unknown:
+            raise ValueError("Unknown tools: " + ", ".join(sorted(unknown)))
+        self._available_tool_names = selected
+        self._emit_local_event("tool_surface_changed", {
+            "stage": "capabilities", "status": "completed",
+            "available_tools": list(self.available_tool_names),
+        })
+
+    def enable_tools(self, names: Iterable[str]) -> None:
+        """Add registered tools to the current model-visible surface."""
+        self.set_available_tools((*self.available_tool_names, *tuple(names)))
+
+    def disable_tools(self, names: Iterable[str]) -> None:
+        """Remove tools from the current model-visible surface."""
+        disabled = {str(name) for name in names}
+        self.set_available_tools(name for name in self.available_tool_names if name not in disabled)
 
     def add_tools(self, tools: Iterable[Any]) -> None:
         for value in tools:
@@ -2905,7 +2997,7 @@ class AsyncAgent:
                            "context_overflow", "reasoning_effort", "temperature",
                            "top_p", "top_k", "min_p"}
             })
-        definitions = [spec.definition() for spec in self.tools.values()]
+        definitions = [spec.definition() for spec in self.available_tools.values()]
         return {
             "tools": definitions,
             "tool_choice": self.tool_choice if definitions else None,
@@ -3348,7 +3440,7 @@ class AsyncAgent:
                 self._messages, **self._context_check_kwargs(request_overrides)
             )
             adjusted = _adapt_context_output_budget(
-                check, request_overrides, self.defaults, has_tools=bool(self.tools)
+                check, request_overrides, self.defaults, has_tools=bool(self.available_tools)
             )
             if adjusted:
                 self._emit_local_event("context_budget_adjusted", {
@@ -3495,7 +3587,7 @@ class AsyncAgent:
         self._pending_context_messages = []
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
-        tool_definitions = [spec.definition() for spec in self.tools.values()]
+        tool_definitions = [spec.definition() for spec in self.available_tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
@@ -3599,7 +3691,7 @@ class AsyncAgent:
                     }))
                 tool_started = time.perf_counter()
                 try:
-                    spec = self.tools.get(call.name)
+                    spec = self.available_tools.get(call.name)
                     if spec is None:
                         raise ToolExecutionError(f"Unknown tool: {call.name}")
                     content = await spec.aexecute(call.arguments)
@@ -3669,7 +3761,7 @@ class AsyncAgent:
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
         self._messages.append(user_message)
         await self._preflight_context()
-        registry = {name: spec.parameters for name, spec in self.tools.items()}
+        registry = {name: spec.parameters for name, spec in self.available_tools.items()}
         protocol = (
             "You are writing a deterministic ARC Python tool program. Return exactly one "
             "complete fenced Python block and no prose. If no registered tool is needed, "
@@ -3714,7 +3806,7 @@ class AsyncAgent:
         executor = None
         if fallback_reason is None:
             executor = self.client.python_tool_executor(
-                self.tools.values(), max_steps=max_steps,
+                self.available_tools.values(), max_steps=max_steps,
                 max_iterations=max_program_iterations, timeout_s=timeout_s,
             )
             try:
@@ -3820,7 +3912,7 @@ class AsyncAgent:
             else self._pending_context_messages + [user_message]
         )
         self._pending_context_messages = []
-        tool_definitions = [spec.definition() for spec in self.tools.values()]
+        tool_definitions = [spec.definition() for spec in self.available_tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
@@ -3931,7 +4023,7 @@ class AsyncAgent:
                     }))
                 tool_started = time.perf_counter()
                 try:
-                    spec = self.tools.get(call.name)
+                    spec = self.available_tools.get(call.name)
                     if spec is None:
                         raise ToolExecutionError(f"Unknown tool: {call.name}")
                     content = await spec.aexecute(call.arguments)

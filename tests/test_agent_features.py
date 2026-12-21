@@ -1572,3 +1572,40 @@ def test_agent_loop_guard_resets_after_a_successful_tool_call():
     assert guard.observe("write_file", {"path": "report.md", "content": "x"}, failure) is None
     assert guard.observe("write_file", {"path": "report.md", "content": "x"}, success) is None
     assert guard.observe("write_file", {"path": "report.md", "content": "x"}, failure) is None
+
+
+def test_agent_can_expose_capabilities_just_in_time(tmp_path):
+    from arc_v2_inference_client.tools import tool as define_tool
+
+    @define_tool
+    def workspace_read(path: str) -> str:
+        """Read a workspace file."""
+        return path
+
+    @define_tool
+    def browser_inspect(url: str) -> str:
+        """Inspect a browser page."""
+        return url
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))) as client:
+        agent = client.agent(
+            tools=[workspace_read, browser_inspect],
+            memory=False,
+            enable_notes=False,
+            instructions="Use only the currently available capability.",
+        )
+
+        assert agent.available_tool_names == ("workspace_read", "browser_inspect")
+        agent.set_available_tools(["workspace_read"])
+        params = agent._context_check_kwargs()
+        assert [item["function"]["name"] for item in params["tools"]] == ["workspace_read"]
+        assert agent.available_tool_names == ("workspace_read",)
+
+        agent.enable_tools(["browser_inspect"])
+        assert set(agent.available_tool_names) == {"workspace_read", "browser_inspect"}
+
+        agent.disable_tools(["workspace_read"])
+        assert agent.available_tool_names == ("browser_inspect",)
+
+        with pytest.raises(ValueError, match="Unknown tools"):
+            agent.set_available_tools(["not_registered"])
