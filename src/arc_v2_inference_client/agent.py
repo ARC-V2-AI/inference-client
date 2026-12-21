@@ -1034,10 +1034,10 @@ class Agent:
             self.tools[spec.name] = spec
 
     def reset(self) -> None:
-        """Discard local history and release any retained Runtime KV context."""
+        """Discard local history and release retained Runtime/KV/task state."""
         context = self.runtime_context
         self.runtime_context = None
-        if context is not None and not context.released:
+        if context is not None and not getattr(context, "released", False):
             try:
                 context.release()
                 self._emit_local_event("runtime_context_released", {
@@ -1046,12 +1046,24 @@ class Agent:
                 })
             except Exception as exc:
                 self.context_warning = f"Runtime context release during reset failed: {type(exc).__name__}: {exc}"
+        self.client_id = f"client-{uuid.uuid4().hex}"
         self._messages = []
         self._pending_context_messages.clear()
         if self.instructions:
             self._messages.append({"role": "system", "content": self.instructions})
         self._memory_initialized = False
         self.last_result = None
+        self.summary = None
+        self.summary_versions.clear()
+        self.archived_transcripts.clear()
+        self.task_state.clear()
+        self.tool_events.clear()
+        self.attachments.clear()
+        self.notes.clear()
+        self.context_warning = None
+        self.memory_warning = None
+        self._cancel_event.clear()
+        self._cancelled = False
 
     def export_state(self) -> dict[str, Any]:
         return {
@@ -2379,18 +2391,29 @@ class AsyncAgent:
             self.tools[spec.name] = spec
 
     def reset(self) -> None:
-        """Reset local history; use areset() to release async Runtime resources."""
+        """Clear local AsyncAgent state after areset() has released Runtime resources."""
+        self.runtime_context = None
+        self.client_id = f"client-{uuid.uuid4().hex}"
         self._messages = []
         self._pending_context_messages.clear()
         if self.instructions:
             self._messages.append({"role": "system", "content": self.instructions})
         self._memory_initialized = False
         self.last_result = None
+        self.summary = None
+        self.summary_versions.clear()
+        self.archived_transcripts.clear()
+        self.task_state.clear()
+        self.tool_events.clear()
+        self.attachments.clear()
+        self.notes.clear()
+        self.context_warning = None
+        self.memory_warning = None
 
     async def areset(self) -> None:
         context = self.runtime_context
         self.runtime_context = None
-        if context is not None and not context.released:
+        if context is not None and not getattr(context, "released", False):
             try:
                 await context.release()
             except Exception as exc:
