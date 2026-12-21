@@ -578,7 +578,50 @@ def _fallback_summary(messages: list[dict[str, Any]], reason: str) -> dict[str, 
 
 
 
-def _message_text(value: Any, *, limit: int = 1200) -> str:
+
+
+def _adapt_context_output_budget(
+    check: Any,
+    request_overrides: Mapping[str, Any] | None,
+    defaults: Mapping[str, Any],
+    *,
+    has_tools: bool,
+) -> dict[str, int] | None:
+    """Shrink the requested generation ceiling to fit the exact inspected prompt."""
+    if not isinstance(request_overrides, dict):
+        return None
+    prompt = getattr(check, "prompt_tokens", None)
+    window = getattr(check, "context_window", None)
+    if prompt is None or window is None:
+        return None
+    margin = int(getattr(check, "safety_margin_tokens", 0) or 0)
+    reasoning = int(getattr(check, "reasoning_budget_tokens", 0) or 0)
+    available = int(window) - int(prompt) - margin
+    headroom = max(256, min(1024, int(window) // 64))
+    if available <= reasoning + 256:
+        return None
+    key = "max_tool_call_tokens" if has_tools else "max_output_tokens"
+    configured = int(
+        request_overrides.get(key)
+        or defaults.get(key)
+        or request_overrides.get("max_output_tokens")
+        or defaults.get("max_output_tokens")
+        or 1024
+    )
+    effective = min(configured, max(256, available - reasoning - headroom))
+    if effective >= configured:
+        return None
+    request_overrides[key] = effective
+    return {
+        "configured_tokens": configured,
+        "effective_tokens": effective,
+        "reasoning_tokens": reasoning,
+        "available_tokens": available,
+        "headroom_tokens": headroom,
+    }
+
+
+def _message_text(value: Any, *, limit: int = 1200) -> str
     if isinstance(value, str):
         return value[:limit]
     if isinstance(value, list):
@@ -1376,7 +1419,7 @@ class Agent:
                 )
                 summary_value = _extract_json_object(response.text)
                 validated = _validated_summary(summary_value)
-            except (ValueError, TypeError) as exc:
+            except Exception as exc:
                 fallback_reason = f"{type(exc).__name__}: {exc}"
                 validated = _fallback_summary(old_messages, fallback_reason)
                 self.context_warning = (
@@ -1619,32 +1662,38 @@ class Agent:
                         })
 
     def _preflight_context(self, request_overrides: Mapping[str, Any] | None = None) -> bool:
-        """Inspect the prospective transcript against this turn's effective budget."""
+        """Inspect and fit every inference iteration, not only the first user turn."""
         if not self.compaction_enabled:
             return False
         try:
             check = self.client.context.check(self._messages, **self._context_check_kwargs(request_overrides))
+            adjusted = _adapt_context_output_budget(
+                check, request_overrides, self.defaults, has_tools=bool(self.tools)
+            )
+            if adjusted:
+                self._emit_local_event("context_budget_adjusted", {
+                    "stage": "context", "status": "warning",
+                    **adjusted,
+                })
+                check = self.client.context.check(
+                    self._messages, **self._context_check_kwargs(request_overrides)
+                )
         except Exception as exc:
             self.context_warning = f"Context inspection unavailable; Runtime enforcement remains active: {exc}"
             return False
         prompt_tokens, context_window = check.prompt_tokens, check.context_window
         if prompt_tokens is None or context_window is None:
             return False
-        output_budget = int(
-            getattr(check, "max_output_tokens", None)
-            or (request_overrides or {}).get("max_tool_call_tokens")
-            or (request_overrides or {}).get("max_output_tokens")
-            or self.defaults.get("max_tool_call_tokens")
-            or self.defaults.get("max_output_tokens")
-            or 1024
-        )
+        output_budget = int(getattr(check, "max_output_tokens", None) or 1024)
         usable = max(1, context_window - output_budget)
-        if check.fits is not False and prompt_tokens / usable < self.compaction_threshold:
+        utilization = prompt_tokens / usable
+        if check.fits is not False and utilization < self.compaction_threshold:
             return False
         self._emit_local_event("context_compaction_started", {
             "stage": "context", "status": "running",
             "prompt_tokens": int(prompt_tokens),
             "context_window": int(context_window),
+            "utilization": round(utilization, 4),
             "retained_turns": self.compaction_recent_turns,
         })
         try:
@@ -1656,14 +1705,15 @@ class Agent:
         except Exception as exc:
             self._emit_local_event("context_compaction_failed", {
                 "stage": "context", "status": "failed",
-                "error_type": type(exc).__name__,
-                "message": str(exc)[:240],
+                "error_type": type(exc).__name__, "message": str(exc)[:240],
             })
             raise
         if not result.get("compacted"):
             if check.fits is False:
                 raise AgentLoopError(
-                    "The protected Agent context and newest turn do not fit; no content was removed."
+                    "The current task cannot fit even after reducing the output budget. "
+                    "No complete tool cycles were available to compact; shorten the newest request "
+                    "or raise the Runtime context window."
                 )
             return False
         if self.runtime_context is None:
@@ -1682,6 +1732,10 @@ class Agent:
             return True
         except Exception as exc:
             self.context_warning = f"Retained context could not be reseeded after compaction; using stateless requests: {exc}"
+            self._emit_local_event("context_reseed_failed", {
+                "stage": "context_lifecycle", "status": "warning",
+                "message": self.context_warning[:300],
+            })
             return False
 
     def _retry_incomplete_tool_call(
@@ -2853,27 +2907,33 @@ class AsyncAgent:
                         })
 
     async def _preflight_context(self, request_overrides: Mapping[str, Any] | None = None) -> bool:
-        """Async context preflight against this turn's effective budget."""
+        """Async context preflight and output-budget fitting for every generation."""
         if not self.compaction_enabled:
             return False
         try:
-            check = await self.client.context.check(self._messages, **self._context_check_kwargs(request_overrides))
+            check = await self.client.context.check(
+                self._messages, **self._context_check_kwargs(request_overrides)
+            )
+            adjusted = _adapt_context_output_budget(
+                check, request_overrides, self.defaults, has_tools=bool(self.tools)
+            )
+            if adjusted:
+                self._emit_local_event("context_budget_adjusted", {
+                    "stage": "context", "status": "warning", **adjusted,
+                })
+                check = await self.client.context.check(
+                    self._messages, **self._context_check_kwargs(request_overrides)
+                )
         except Exception as exc:
             self.context_warning = f"Context inspection unavailable; Runtime enforcement remains active: {exc}"
             return False
         prompt_tokens, context_window = check.prompt_tokens, check.context_window
         if prompt_tokens is None or context_window is None:
             return False
-        output_budget = int(
-            getattr(check, "max_output_tokens", None)
-            or (request_overrides or {}).get("max_tool_call_tokens")
-            or (request_overrides or {}).get("max_output_tokens")
-            or self.defaults.get("max_tool_call_tokens")
-            or self.defaults.get("max_output_tokens")
-            or 1024
-        )
+        output_budget = int(getattr(check, "max_output_tokens", None) or 1024)
         usable = max(1, context_window - output_budget)
-        if check.fits is not False and prompt_tokens / usable < self.compaction_threshold:
+        utilization = prompt_tokens / usable
+        if check.fits is not False and utilization < self.compaction_threshold:
             return False
         result = await self.compact(
             keep_recent_turns=self.compaction_recent_turns,
@@ -2883,7 +2943,9 @@ class AsyncAgent:
         if not result.get("compacted"):
             if check.fits is False:
                 raise AgentLoopError(
-                    "The protected Agent context and newest turn do not fit; no content was removed."
+                    "The current task cannot fit even after reducing the output budget. "
+                    "No complete tool cycles were available to compact; shorten the newest request "
+                    "or raise the Runtime context window."
                 )
             return False
         if self.runtime_context is None:
@@ -2902,6 +2964,10 @@ class AsyncAgent:
             return True
         except Exception as exc:
             self.context_warning = f"Retained context could not be reseeded after compaction; using stateless requests: {exc}"
+            self._emit_local_event("context_reseed_failed", {
+                "stage": "context_lifecycle", "status": "warning",
+                "message": self.context_warning[:300],
+            })
             return False
 
     async def _retry_incomplete_tool_call(
