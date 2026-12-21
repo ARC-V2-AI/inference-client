@@ -1230,6 +1230,7 @@ def test_adaptive_context_output_budget_reserves_room_for_large_tool_prompts():
 def test_agent_reset_releases_context_and_clears_task_scoped_state(tmp_path):
     class FakeContext:
         id = "ctx-reset-new-session"
+        client_id = "client-reset"
         released = False
 
         def release(self):
