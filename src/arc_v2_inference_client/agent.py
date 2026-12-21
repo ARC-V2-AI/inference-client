@@ -1954,6 +1954,8 @@ class Agent:
                     _trace_snapshot(trace_events, started_at, trace), parsed
                 )
                 self.last_result = result
+                if self._compaction_requested:
+                    self._preflight_context(params)
                 active_task = self.task_state.get("active_task")
                 if isinstance(active_task, dict):
                     active_task["status"] = "completed"
@@ -2269,6 +2271,8 @@ class Agent:
                     response.text, response,
                     _trace_snapshot(trace_events, started_at, trace)
                 )
+                if self._compaction_requested:
+                    self._preflight_context(params)
                 active_task = self.task_state.get("active_task")
                 if isinstance(active_task, dict):
                     active_task["status"] = "completed"
@@ -3329,6 +3333,8 @@ class AsyncAgent:
                     _trace_snapshot(trace_events, started_at, trace), parsed
                 )
                 self.last_result = result
+                if self._compaction_requested:
+                    await self._preflight_context(params)
                 active_task = self.task_state.get("active_task")
                 if isinstance(active_task, dict):
                     active_task["status"] = "completed"
@@ -3651,6 +3657,8 @@ class AsyncAgent:
                     response.text, response,
                     _trace_snapshot(trace_events, started_at, trace)
                 )
+                if self._compaction_requested:
+                    await self._preflight_context(params)
                 active_task = self.task_state.get("active_task")
                 if isinstance(active_task, dict):
                     active_task["status"] = "completed"
