@@ -50,6 +50,6 @@ jobs:
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" \
               --title "ARC Inference Client ${TAG}" \
-              --notes "ARC Inference Client ${VERSION}. Includes adaptive context management, active-task checkpoints and compaction recovery."
+              --notes "ARC Inference Client ${VERSION}. Adds just-in-time model-visible tool surfaces so the harness can expose only the current phase's capabilities."
           fi
           gh release upload "${TAG}" dist/* --clobber
