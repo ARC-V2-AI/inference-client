@@ -75,8 +75,10 @@ def test_sandbox_shared_network_is_explicit_and_opt_in(tmp_path, monkeypatch):
 
 
 
-def test_sandbox_pip_installs_into_persistent_workspace_user_site(tmp_path, monkeypatch):
+def test_sandbox_pip_installs_into_persistent_workspace_venv(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
+    if not Path("/usr/bin/python3").is_file() and not Path("/usr/bin/python").is_file():
+        pytest.skip("system Python interpreter is unavailable in this test environment")
     sandbox = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
 
     command = sandbox.build_command("python3 -m pip install requests")
@@ -93,6 +95,9 @@ def test_sandbox_pip_installs_into_persistent_workspace_user_site(tmp_path, monk
     assert pairs["PATH"].startswith("/workspace/.arc-sandbox/venv/bin:")
     assert (tmp_path / ".arc-sandbox" / "venv" / "pyvenv.cfg").is_file()
     assert (tmp_path / ".arc-sandbox" / "venv" / "bin" / "pip").is_file()
+    assert (tmp_path / ".arc-sandbox" / "venv" / "bin" / "python").is_file()
+    venv_config = (tmp_path / ".arc-sandbox" / "venv" / "pyvenv.cfg").read_text(encoding="utf-8")
+    assert "home = /usr/bin" in venv_config
     assert (tmp_path / ".arc-sandbox" / "pip-cache").is_dir()
     sandbox.close()
 
