@@ -159,6 +159,7 @@ class Sandbox:
                 )
             directory.chmod(0o700)
         self._ensure_virtual_environment()
+        self._repair_pip_launchers()
         # Cache is disposable. Keep installed packages, but reclaim a runaway
         # download/build cache automatically instead of deleting the environment.
         if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
@@ -203,6 +204,26 @@ class Sandbox:
         if not resolved_venv.is_relative_to(self.workspace):
             raise SandboxConfigurationError("The package virtual environment escaped the workspace.")
         self.venv_dir.chmod(0o700)
+
+    def _repair_pip_launchers(self) -> None:
+        """Rewrite pip entry-point shebangs for the sandbox's /workspace mount path."""
+        sandbox_python = f"/workspace/{_SANDBOX_STATE_DIR}/venv/bin/python"
+        bin_dir = self.venv_dir / "bin"
+        for launcher in bin_dir.glob("pip*"):
+            if not launcher.is_file():
+                continue
+            try:
+                contents = launcher.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            lines = contents.splitlines()
+            if not lines or not lines[0].startswith("#!"):
+                continue
+            expected = f"#!{sandbox_python}"
+            if lines[0] != expected:
+                lines[0] = expected
+                launcher.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+            launcher.chmod(0o700)
 
     @staticmethod
     def _directory_size(path: Path) -> int:
