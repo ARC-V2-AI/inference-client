@@ -1783,15 +1783,16 @@ class Agent:
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
+        self._begin_task_checkpoint(prompt)
         self._messages.append(user_message)
+        if self.session_id:
+            self.save()
         context_reseeded = self._preflight_context(params)
         pending_delta: list[dict[str, Any]] = (
             [] if context_reseeded
             else self._pending_context_messages + [user_message]
         )
         self._pending_context_messages = []
-        params = {key: value for key, value in self.defaults.items() if value is not None}
-        params.update(kwargs)
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
         tool_definitions = [spec.definition() for spec in self.tools.values()]
@@ -1802,6 +1803,10 @@ class Agent:
         incomplete_retries = 0
 
         for iteration in range(1, self.max_iterations + 1):
+            if iteration > 1:
+                context_reseeded = self._preflight_context(params)
+                if context_reseeded:
+                    pending_delta = []
             request = dict(params)
             if tool_definitions:
                 request["tools"] = tool_definitions
@@ -1868,6 +1873,14 @@ class Agent:
                     _trace_snapshot(trace_events, started_at, trace), parsed
                 )
                 self.last_result = result
+                active_task = self.task_state.get("active_task")
+                if isinstance(active_task, dict):
+                    active_task["status"] = "completed"
+                    active_task["next_action"] = "Task completed."
+                    active_task["updated_at"] = time.time()
+                    self._save_task_checkpoint_note()
+                    if self.session_id:
+                        self.save()
                 return result
             tool_messages = _tool_messages(
                 response.tool_calls, self.tools, error_mode=self.tool_error_mode,
@@ -1881,8 +1894,14 @@ class Agent:
                     "name": call.name, "arguments": call.arguments_dict(),
                     "result": tool_result, "success": success, "error": error,
                 })
+                self._record_task_tool_result(
+                    call.name, call.arguments_dict(), tool_result, success, error
+                )
             self._messages.extend(tool_messages)
             pending_delta = tool_messages
+            self._save_task_checkpoint_note()
+            if self.session_id:
+                self.save()
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
 
     def run_python(
@@ -2062,15 +2081,16 @@ class Agent:
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
+        self._begin_task_checkpoint(prompt)
         self._messages.append(user_message)
+        if self.session_id:
+            self.save()
         context_reseeded = self._preflight_context(params)
         pending_delta: list[dict[str, Any]] = (
             [] if context_reseeded
             else self._pending_context_messages + [user_message]
         )
         self._pending_context_messages = []
-        params = {key: value for key, value in self.defaults.items() if value is not None}
-        params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
@@ -2079,6 +2099,10 @@ class Agent:
         incomplete_retries = 0
 
         for iteration in range(1, self.max_iterations + 1):
+            if iteration > 1:
+                context_reseeded = self._preflight_context(params)
+                if context_reseeded:
+                    pending_delta = []
             request = dict(params)
             request["stream"] = True
             if tool_definitions:
@@ -2164,6 +2188,14 @@ class Agent:
                     response.text, response,
                     _trace_snapshot(trace_events, started_at, trace)
                 )
+                active_task = self.task_state.get("active_task")
+                if isinstance(active_task, dict):
+                    active_task["status"] = "completed"
+                    active_task["next_action"] = "Task completed."
+                    active_task["updated_at"] = time.time()
+                    self._save_task_checkpoint_note()
+                    if self.session_id:
+                        self.save()
                 if trace:
                     event = AgentEvent("agent_completed", {"iteration": iteration})
                     trace_events.append(event)
@@ -2180,12 +2212,28 @@ class Agent:
                 )
             except Exception:
                 raise
+            for call, message in zip(response.tool_calls, tool_results):
+                tool_result = message.get("content")
+                success, error = _tool_result_outcome(tool_result)
+                self._record_tool_event({
+                    "name": call.name, "arguments": call.arguments_dict(),
+                    "result": tool_result, "success": success, "error": error,
+                })
+                self._record_task_tool_result(
+                    call.name, call.arguments_dict(), tool_result, success, error
+                )
             self._messages.extend(tool_results)
             pending_delta = tool_results
+            self._save_task_checkpoint_note()
+            if self.session_id:
+                self.save()
             if trace:
                 # Emit the tool events added since the last trace emission.
                 for event in trace_events[-(2 * len(tool_results)):]:
                     yield event
+            await self._save_task_checkpoint_note()
+            if self.session_id:
+                await self.save()
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
 
 
@@ -3015,15 +3063,16 @@ class AsyncAgent:
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
+        self._begin_task_checkpoint(prompt)
         self._messages.append(user_message)
+        if self.session_id:
+            await self.save()
         context_reseeded = await self._preflight_context(params)
         pending_delta: list[dict[str, Any]] = (
             [] if context_reseeded
             else self._pending_context_messages + [user_message]
         )
         self._pending_context_messages = []
-        params = {key: value for key, value in self.defaults.items() if value is not None}
-        params.update(kwargs)
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
         tool_definitions = [spec.definition() for spec in self.tools.values()]
@@ -3034,6 +3083,10 @@ class AsyncAgent:
         incomplete_retries = 0
 
         for iteration in range(1, self.max_iterations + 1):
+            if iteration > 1:
+                context_reseeded = await self._preflight_context(params)
+                if context_reseeded:
+                    pending_delta = []
             request = dict(params)
             if tool_definitions:
                 request["tools"] = tool_definitions
@@ -3102,6 +3155,14 @@ class AsyncAgent:
                     _trace_snapshot(trace_events, started_at, trace), parsed
                 )
                 self.last_result = result
+                active_task = self.task_state.get("active_task")
+                if isinstance(active_task, dict):
+                    active_task["status"] = "completed"
+                    active_task["next_action"] = "Task completed."
+                    active_task["updated_at"] = time.time()
+                    await self._save_task_checkpoint_note()
+                    if self.session_id:
+                        await self.save()
                 return result
 
             for call in response.tool_calls:
@@ -3136,7 +3197,13 @@ class AsyncAgent:
                     "result": tool_message.get("content"), "success": success,
                     "error": error,
                 })
+                await self._record_task_tool_result(
+                    call.name, call.arguments_dict(), success, error
+                )
                 pending_delta.append(tool_message)
+            await self._save_task_checkpoint_note()
+            if self.session_id:
+                await self.save()
                 if trace:
                     trace_events.append(AgentEvent("tool_call_completed", {
                         "iteration": iteration,
@@ -3314,15 +3381,16 @@ class AsyncAgent:
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         user_message = {"role": "user", "content": await self._prepare_user_content(prompt)}
+        self._begin_task_checkpoint(prompt)
         self._messages.append(user_message)
+        if self.session_id:
+            await self.save()
         context_reseeded = await self._preflight_context(params)
         pending_delta: list[dict[str, Any]] = (
             [] if context_reseeded
             else self._pending_context_messages + [user_message]
         )
         self._pending_context_messages = []
-        params = {key: value for key, value in self.defaults.items() if value is not None}
-        params.update(kwargs)
         tool_definitions = [spec.definition() for spec in self.tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
@@ -3331,6 +3399,10 @@ class AsyncAgent:
         incomplete_retries = 0
 
         for iteration in range(1, self.max_iterations + 1):
+            if iteration > 1:
+                context_reseeded = await self._preflight_context(params)
+                if context_reseeded:
+                    pending_delta = []
             request = dict(params)
             request["stream"] = True
             if tool_definitions:
@@ -3405,6 +3477,14 @@ class AsyncAgent:
                     response.text, response,
                     _trace_snapshot(trace_events, started_at, trace)
                 )
+                active_task = self.task_state.get("active_task")
+                if isinstance(active_task, dict):
+                    active_task["status"] = "completed"
+                    active_task["next_action"] = "Task completed."
+                    active_task["updated_at"] = time.time()
+                    await self._save_task_checkpoint_note()
+                    if self.session_id:
+                        await self.save()
                 if trace:
                     event = AgentEvent("agent_completed", {"iteration": iteration})
                     trace_events.append(event)
@@ -3429,10 +3509,21 @@ class AsyncAgent:
                         raise
                     content = serialize_result({"ok": False, "error": str(exc)})
                     success, error = False, str(exc)
-                self._messages.append({
+                tool_message = {
                     "role": "tool", "tool_call_id": call.id,
                     "name": call.name, "content": content,
+                }
+                archived_messages = await self._archive_tool_messages([tool_message])
+                tool_message = archived_messages[0]
+                self._messages.append(tool_message)
+                await self._record_tool_event({
+                    "name": call.name, "arguments": call.arguments_dict(),
+                    "result": tool_message.get("content"), "success": success,
+                    "error": error,
                 })
+                await self._record_task_tool_result(
+                    call.name, call.arguments_dict(), success, error
+                )
                 if trace:
                     event = AgentEvent("tool_call_completed", {
                         "iteration": iteration, "call_id": call.id,
