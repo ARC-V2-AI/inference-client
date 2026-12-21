@@ -268,6 +268,7 @@ class Sandbox:
         if self.venv_dir.exists():
             shutil.rmtree(self.venv_dir)
         self._ensure_virtual_environment()
+        self._repair_pip_launchers()
         cache = self.clear_package_cache()
         return {
             "environment_reset": True,
