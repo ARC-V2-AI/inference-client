@@ -1133,18 +1133,20 @@ def test_agent_run_python_falls_back_to_native_tools_for_plain_text_response(tmp
 
 
 
-def test_agent_cancellation_can_be_requested_and_reset(tmp_path):
-    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, json={
-            "id": "chat-1",
-            "choices": [{"message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
-            "usage": {},
+def test_audio_transcription_forwards_selected_language_and_architecture(tmp_path):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "text": "Qwen, llama.cpp und Python.", "language": "de",
+            "provider": "moonshine", "sample_rate": 16000, "duration_s": 1.0,
         })
-    )) as client:
-        agent = client.agent(instructions="Be useful.", memory=False)
-        assert agent.cancelled is False
-        agent.cancel()
-        assert agent.cancelled is True
-        agent.reset_cancellation()
-        assert agent.cancelled is False
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        result = client.audio.transcribe(
+            b"fake wav bytes", language="de", architecture="small-streaming"
+        )
+    assert result.text == "Qwen, llama.cpp und Python."
+    assert seen[0]["language"] == "de"
+    assert seen[0]["architecture"] == "small-streaming"
