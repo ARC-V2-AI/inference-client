@@ -554,6 +554,15 @@ class Sandbox:
         returncode = record.process.returncode
         duration = max(0.0, time.monotonic() - info.started_at)
         self._release_process(info.process_id)
+        # Reclaim transient wheel/download/build artifacts after a command
+        # completes, while keeping the installed workspace venv untouched.
+        if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
+            try:
+                self.clear_package_cache()
+            except OSError:
+                # A cleanup failure must not turn a successfully executed
+                # package install into a command failure. status() exposes size.
+                pass
         return SandboxResult(
             command=info.command,
             returncode=int(returncode if returncode is not None else -1),
