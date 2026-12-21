@@ -158,6 +158,17 @@ class Sandbox:
                     f"Sandbox directory escaped workspace: {directory.name}"
                 )
             directory.chmod(0o700)
+        self._ensure_virtual_environment()
+        if not resolved_venv.is_relative_to(self.workspace):
+            raise SandboxConfigurationError("The package virtual environment escaped the workspace.")
+        self.venv_dir.chmod(0o700)
+        # Cache is disposable. Keep installed packages, but reclaim a runaway
+        # download/build cache automatically instead of deleting the environment.
+        if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
+            self.clear_package_cache()
+
+    def _ensure_virtual_environment(self) -> None:
+        """Create a workspace venv from the system Python mounted inside bubblewrap."""
         venv_python = self.venv_dir / "bin" / "python"
         venv_pip = self.venv_dir / "bin" / "pip"
         venv_config = self.venv_dir / "pyvenv.cfg"
@@ -195,10 +206,6 @@ class Sandbox:
         if not resolved_venv.is_relative_to(self.workspace):
             raise SandboxConfigurationError("The package virtual environment escaped the workspace.")
         self.venv_dir.chmod(0o700)
-        # Cache is disposable. Keep installed packages, but reclaim a runaway
-        # download/build cache automatically instead of deleting the environment.
-        if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
-            self.clear_package_cache()
 
     @staticmethod
     def _directory_size(path: Path) -> int:
@@ -226,6 +233,30 @@ class Sandbox:
             "cache_bytes": self._directory_size(self.pip_cache_dir),
             "installed_packages_preserved": True,
             "path": f"/workspace/{_SANDBOX_STATE_DIR}/pip-cache",
+        }
+
+    def clear_package_environment(self) -> dict[str, int | str]:
+        """Reset workspace-installed Python packages; refuse while a command is running."""
+        with self._lock:
+            running = [
+                record for record in self._processes.values()
+                if record.process.poll() is None
+            ]
+            if running:
+                raise SandboxError(
+                    "Cannot reset sandbox packages while a sandbox process is running. Stop processes first."
+                )
+        before = self._directory_size(self.venv_dir) if self.venv_dir.exists() else 0
+        if self.venv_dir.exists():
+            shutil.rmtree(self.venv_dir)
+        self._ensure_virtual_environment()
+        cache = self.clear_package_cache()
+        return {
+            "environment_reset": True,
+            "bytes_freed": before + int(cache.get("bytes_freed", 0)),
+            "installed_packages_removed": True,
+            "package_path": f"/workspace/{_SANDBOX_STATE_DIR}/venv",
+            "pip_cache_cleared": True,
         }
 
     @staticmethod
