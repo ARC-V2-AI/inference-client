@@ -1697,8 +1697,20 @@ class Agent:
         if prompt_tokens is None or context_window is None:
             return False
         output_budget = int(getattr(check, "max_output_tokens", None) or 1024)
-        usable = max(1, context_window - output_budget)
+        safety_margin = int(getattr(check, "safety_margin_tokens", 0) or 0)
+        usable = max(1, context_window - output_budget - safety_margin)
         utilization = prompt_tokens / usable
+        self._emit_local_event("context_usage_updated", {
+            "stage": "context", "status": "updated",
+            "prompt_tokens": int(prompt_tokens),
+            "context_window": int(context_window),
+            "remaining_tokens": max(0, int(context_window - prompt_tokens - output_budget - safety_margin)),
+            "max_output_tokens": output_budget,
+            "safety_margin_tokens": safety_margin,
+            "utilization": round(utilization, 4),
+            "fits": check.fits,
+            "compaction_approaching": utilization >= 0.60,
+        })
         if check.fits is not False and utilization < self.compaction_threshold:
             return False
         self._emit_local_event("context_compaction_started", {
@@ -3015,8 +3027,20 @@ class AsyncAgent:
         if prompt_tokens is None or context_window is None:
             return False
         output_budget = int(getattr(check, "max_output_tokens", None) or 1024)
-        usable = max(1, context_window - output_budget)
+        safety_margin = int(getattr(check, "safety_margin_tokens", 0) or 0)
+        usable = max(1, context_window - output_budget - safety_margin)
         utilization = prompt_tokens / usable
+        self._emit_local_event("context_usage_updated", {
+            "stage": "context", "status": "updated",
+            "prompt_tokens": int(prompt_tokens),
+            "context_window": int(context_window),
+            "remaining_tokens": max(0, int(context_window - prompt_tokens - output_budget - safety_margin)),
+            "max_output_tokens": output_budget,
+            "safety_margin_tokens": safety_margin,
+            "utilization": round(utilization, 4),
+            "fits": check.fits,
+            "compaction_approaching": utilization >= 0.60,
+        })
         if check.fits is not False and utilization < self.compaction_threshold:
             return False
         result = await self.compact(
