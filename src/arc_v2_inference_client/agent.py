@@ -402,7 +402,7 @@ def _tool_loop_failure_cause(name: str, arguments: Mapping[str, Any], result: An
         ("fontconfig", r"fontconfig[^\n]*(?:error|failed)|error.*fontconfig"),
         ("timeout", r"timed out|timeout|timed_out"),
         ("permission", r"permission denied|operation not permitted|access denied"),
-        "missing-dependency", r"no module named|command not found|no such file or directory|playwright.{0,160}(?:not available|not installed|missing)|(?:browser|chromium).{0,160}(?:not available|not installed|missing)")
+        ("missing-dependency", r"no module named|command not found|no such file or directory|playwright.{0,160}(?:not available|not installed|missing)|(?:browser|chromium).{0,160}(?:not available|not installed|missing)"),
     )
     for label, pattern in patterns:
         if re.search(pattern, output):
