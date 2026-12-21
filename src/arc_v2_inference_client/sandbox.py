@@ -14,7 +14,6 @@ import sys
 import tempfile
 import threading
 import time
-import venv
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -162,15 +161,34 @@ class Sandbox:
         venv_python = self.venv_dir / "bin" / "python"
         venv_pip = self.venv_dir / "bin" / "pip"
         venv_config = self.venv_dir / "pyvenv.cfg"
-        if not (venv_python.exists() and venv_pip.exists() and venv_config.is_file()):
+        if not (venv_python.is_file() and venv_pip.is_file() and venv_config.is_file()):
             if self.venv_dir.exists():
                 shutil.rmtree(self.venv_dir)
-            try:
-                venv.EnvBuilder(with_pip=True, clear=False, symlinks=True).create(self.venv_dir)
-            except Exception as exc:
+            base_python = next(
+                (
+                    candidate for candidate in (Path("/usr/bin/python3"), Path("/usr/bin/python"))
+                    if candidate.is_file() and os.access(candidate, os.X_OK)
+                ),
+                None,
+            )
+            if base_python is None:
                 raise SandboxConfigurationError(
-                    "Could not initialize the persistent workspace Python environment. "
-                    "Ensure this ARC Python installation includes venv/ensurepip: "
+                    "The sandbox needs /usr/bin/python3 (or /usr/bin/python) to create its "
+                    "persistent workspace environment. Install the system Python package first."
+                )
+            try:
+                completed = subprocess.run(
+                    [str(base_python), "-m", "venv", "--copies", str(self.venv_dir)],
+                    capture_output=True, text=True, timeout=120, check=False,
+                )
+                if completed.returncode != 0:
+                    detail = (completed.stderr or completed.stdout or "venv creation failed").strip()
+                    raise SandboxConfigurationError(
+                        f"Could not initialize the sandbox Python environment: {detail[:500]}"
+                    )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise SandboxConfigurationError(
+                    "Could not initialize the persistent workspace Python environment: "
                     f"{type(exc).__name__}: {str(exc)[:240]}"
                 ) from exc
         resolved_venv = self.venv_dir.resolve()
@@ -238,6 +256,7 @@ class Sandbox:
                     "path": f"/workspace/{_SANDBOX_STATE_DIR}/venv",
                     "persistent": True,
                     "virtual_environment": True,
+                    "base_interpreter": "/usr/bin/python3 or /usr/bin/python",
                     "installed_bytes": self._directory_size(self.venv_dir),
                     "pip_cache_bytes": self._directory_size(self.pip_cache_dir),
                     "pip_cache_limit_bytes": _PIP_CACHE_MAX_BYTES,
