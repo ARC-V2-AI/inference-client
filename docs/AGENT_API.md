@@ -275,3 +275,12 @@ When `set_available_tools()`, `enable_tools()` or `disable_tools()` is called
 from a tool implementation, the Agent rebuilds the advertised function schemas
 before the next model iteration in the same `run()` or `stream()`. The harness
 can therefore stage capabilities without ending the task or restarting the Agent.
+
+
+## Capability-family no-progress guard
+
+The SDK stops an autonomous loop when distinct failed tool calls are clearly retries
+of one unavailable capability. For example, a failed browser screenshot followed by
+a sandbox Playwright installation attempt is classified as one blocked browser-preview
+path. Any successful tool call resets the guard. The guard emits a structured
+`tool_loop_detected` event so the harness can show the blocker and ask the user.

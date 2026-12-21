@@ -50,6 +50,6 @@ jobs:
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" \
               --title "ARC Inference Client ${TAG}" \
-              --notes "ARC Inference Client ${VERSION}. Refreshes just-in-time tool schemas between model iterations, allowing capabilities to be activated by the harness during a single run."
+              --notes "ARC Inference Client ${VERSION}. Adds capability-family no-progress detection so repeated failed browser setup attempts stop before burning the model's iteration budget."
           fi
           gh release upload "${TAG}" dist/* --clobber

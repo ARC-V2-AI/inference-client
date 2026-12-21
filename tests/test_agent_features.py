@@ -1694,3 +1694,48 @@ def test_agent_refreshes_available_tools_after_harness_activation(tmp_path):
     assert observed_surfaces[0] == ["request_capability"]
     assert "browser_inspect" in observed_surfaces[1]
     assert "browser_inspect" in observed_surfaces[2]
+
+
+def test_agent_loop_guard_stops_distinct_browser_preview_retries():
+    from arc_v2_inference_client.agent import _ToolLoopGuard
+
+    guard = _ToolLoopGuard()
+    missing_browser = {
+        "ok": False,
+        "missing_dependency": "playwright",
+        "message": "Playwright is not available for browser_screenshot.",
+    }
+    blocked_install = {
+        "ok": True,
+        "exit_code": 1,
+        "stdout": "",
+        "stderr": "Network is disabled in the sandbox; could not install playwright.",
+    }
+
+    assert guard.observe(
+        "browser_screenshot",
+        {"url": "http://localhost:3000"},
+        json.dumps(missing_browser),
+    ) is None
+    detected = guard.observe(
+        "run_command",
+        {"command": "pip install playwright && playwright install chromium"},
+        json.dumps(blocked_install),
+    )
+    assert detected is not None
+    assert detected["cause"] == "browser-preview-failed"
+    assert detected["repeated_failures"] == 2
+
+
+def test_agent_loop_guard_resets_browser_family_after_success():
+    from arc_v2_inference_client.agent import _ToolLoopGuard
+
+    guard = _ToolLoopGuard()
+    failure = json.dumps({"ok": False, "message": "Chromium unavailable"})
+    success = json.dumps({"ok": True, "screenshot": "artifacts/preview.png"})
+    assert guard.observe("browser_screenshot", {"url": "http://localhost"}, failure) is None
+    assert guard.observe("browser_inspect", {"url": "http://localhost"}, success) is None
+    assert guard.observe(
+        "run_command", {"command": "pip install playwright"},
+        json.dumps({"ok": False, "exit_code": 1, "stderr": "Network unreachable"}),
+    ) is None
