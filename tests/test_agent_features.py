@@ -1150,3 +1150,108 @@ def test_audio_transcription_forwards_selected_language_and_architecture(tmp_pat
     assert result.text == "Qwen, llama.cpp und Python."
     assert seen[0]["language"] == "de"
     assert seen[0]["architecture"] == "small-streaming"
+
+
+
+def test_active_task_compaction_keeps_tool_call_pairs_and_latest_cycle():
+    from arc_v2_inference_client.agent import _active_tool_compaction_plan
+
+    messages = [
+        {"role": "system", "content": "System instructions"},
+        {"role": "user", "content": "Build a website and verify it."},
+        {"role": "assistant", "tool_calls": [
+            {"id": "call-1", "type": "function", "function": {
+                "name": "write_file", "arguments": '{"path":"index.html"}'
+            }}
+        ]},
+        {"role": "tool", "tool_call_id": "call-1", "name": "write_file", "content": "index.html created"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "call-2", "type": "function", "function": {
+                "name": "write_file", "arguments": '{"path":"styles.css"}'
+            }}
+        ]},
+        {"role": "tool", "tool_call_id": "call-2", "name": "write_file", "content": "styles.css created"},
+        {"role": "assistant", "tool_calls": [
+            {"id": "call-3", "type": "function", "function": {
+                "name": "run_command", "arguments": '{"command":"npm test"}'
+            }}
+        ]},
+        {"role": "tool", "tool_call_id": "call-3", "name": "run_command", "content": "tests passed"},
+    ]
+    plan = _active_tool_compaction_plan(
+        messages,
+        {"active_task": {
+            "goal": "Build a website and verify it.",
+            "completed_steps": ["write_file · index.html · success", "write_file · styles.css · success"],
+            "open_tasks": ["Capture a browser screenshot"],
+            "next_action": "Start the browser and inspect the page.",
+        }},
+        [
+            {"name": "write_file", "arguments": {"path": "index.html"}, "success": True},
+            {"name": "write_file", "arguments": {"path": "styles.css"}, "success": True},
+        ],
+        keep_recent_cycles=1,
+    )
+
+    assert plan is not None
+    retained = plan["messages"]
+    assert retained[0]["role"] == "system"
+    assert any(item.get("role") == "user" and "Build a website" in item.get("content", "") for item in retained)
+    assistant_calls = [
+        call["id"]
+        for item in retained if item.get("role") == "assistant"
+        for call in item.get("tool_calls", [])
+    ]
+    tool_results = [item.get("tool_call_id") for item in retained if item.get("role") == "tool"]
+    assert assistant_calls == ["call-3"]
+    assert tool_results == ["call-3"]
+    assert "Capture a browser screenshot" in plan["summary"]["open_tasks"]
+    assert plan["summary"]["summary_source"] == "deterministic_active_task_checkpoint"
+
+
+def test_adaptive_context_output_budget_reserves_room_for_large_tool_prompts():
+    from types import SimpleNamespace
+    from arc_v2_inference_client.agent import _adapt_context_output_budget
+
+    check = SimpleNamespace(
+        prompt_tokens=11_135,
+        context_window=16_384,
+        safety_margin_tokens=128,
+        reasoning_budget_tokens=768,
+    )
+    request = {"max_output_tokens": 2_048, "max_tool_call_tokens": 8_192}
+    adjusted = _adapt_context_output_budget(check, request, request, has_tools=True)
+
+    assert adjusted is not None
+    assert request["max_tool_call_tokens"] == 4_097
+    assert adjusted["effective_tokens"] + adjusted["reasoning_tokens"] + adjusted["headroom_tokens"] <= adjusted["available_tokens"]
+
+
+def test_agent_reset_releases_context_and_clears_task_scoped_state(tmp_path):
+    class FakeContext:
+        id = "ctx-reset-new-session"
+        released = False
+
+        def release(self):
+            self.released = True
+            return {"released": True}
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))) as client:
+        agent = client.agent(instructions="Keep the task safe.")
+        context = FakeContext()
+        agent.attach_runtime_context(context)
+        old_client_id = agent.client_id
+        agent.task_state["active_task"] = {"goal": "Old task"}
+        agent.summary = {"goal": "Old task"}
+        agent.notes.add("Old task checkpoint", tags=["arc-active-task"], priority=9)
+        agent.tool_events.append({"name": "write_file", "success": True})
+
+        agent.reset()
+
+    assert context.released is True
+    assert agent.runtime_context is None
+    assert agent.client_id != old_client_id
+    assert agent.task_state == {}
+    assert agent.summary is None
+    assert agent.notes.serialize()["notes"] == []
+    assert agent.tool_events == []
