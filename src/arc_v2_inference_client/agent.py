@@ -330,7 +330,7 @@ def _tool_loop_action_key(name: str, arguments: Mapping[str, Any]) -> str:
         if pip_match:
             tail = pip_match.group("args")
             tail = re.sub(
-                r"--(?:index-url|extra-index-url|trusted-host|proxy|timeout|retries)\s+(?:"[^"]*"|'[^']*'|\S+)",
+                r"--(?:index-url|extra-index-url|trusted-host|proxy|timeout|retries)\s+\S+",
                 " ", tail,
             )
             tail = re.sub(r"--[a-z][a-z0-9-]*(?:=[^\s]+)?", " ", tail)
@@ -3588,7 +3588,6 @@ class AsyncAgent:
                         await self.save()
                 return result
 
-            loop_detection: dict[str, Any] | None = None
             loop_detection: dict[str, Any] | None = None
             for call in response.tool_calls:
                 if trace:
