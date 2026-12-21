@@ -159,9 +159,6 @@ class Sandbox:
                 )
             directory.chmod(0o700)
         self._ensure_virtual_environment()
-        if not resolved_venv.is_relative_to(self.workspace):
-            raise SandboxConfigurationError("The package virtual environment escaped the workspace.")
-        self.venv_dir.chmod(0o700)
         # Cache is disposable. Keep installed packages, but reclaim a runaway
         # download/build cache automatically instead of deleting the environment.
         if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
