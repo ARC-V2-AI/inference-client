@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -176,10 +177,13 @@ def test_sandbox_refuses_package_reset_while_process_is_running(tmp_path, monkey
     if not Path("/usr/bin/python3").is_file() and not Path("/usr/bin/python").is_file():
         pytest.skip("system Python interpreter is unavailable in this test environment")
     sandbox = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
-    info = sandbox.start_process(["python3", "-c", "import time; time.sleep(2)"])
+    # Simulate a managed server without requiring bubblewrap to be installed in CI.
+    sandbox._processes["fake-running-process"] = SimpleNamespace(
+        process=SimpleNamespace(poll=lambda: None)
+    )
     try:
         with pytest.raises(sandbox_module.SandboxError, match="process is running"):
             sandbox.clear_package_environment()
     finally:
-        sandbox.stop_process(info.process_id)
+        sandbox._processes.clear()
         sandbox.close()
