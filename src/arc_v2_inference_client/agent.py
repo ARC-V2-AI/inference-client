@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import re
 import queue
 import threading
 import time
@@ -318,6 +319,121 @@ def _tool_result_outcome(value: Any) -> tuple[bool, str | None]:
         reason = value.get("message") or value.get("error") or "tool returned ok=false"
         return False, str(reason)[:1_000]
     return True, None
+
+
+def _tool_loop_action_key(name: str, arguments: Mapping[str, Any]) -> str:
+    """Normalize an operation enough to recognize common retry variants."""
+    if name == "run_command":
+        command = str(arguments.get("command") or "").strip().casefold()
+        command = command.split("|", 1)[0].split(";", 1)[0].strip()
+        pip_match = re.search(r"(?:[\w./-]+/)?pip(?:3(?:\.\d+)?)?\s+install\b(?P<args>.*)", command)
+        if pip_match:
+            tail = pip_match.group("args")
+            tail = re.sub(
+                r"--(?:index-url|extra-index-url|trusted-host|proxy|timeout|retries)\s+\S+",
+                " ", tail,
+            )
+            tail = re.sub(r"--[a-z][a-z0-9-]*(?:=[^\s]+)?", " ", tail)
+            packages = re.findall(r"[a-z0-9_.-]+(?:==[a-z0-9_.+!-]+)?", tail)
+            if packages:
+                return "run_command:pip-install:" + ",".join(sorted(packages))
+        command = re.sub(r"\s+", " ", command)
+        return "run_command:" + command
+    try:
+        normalized = json.dumps(dict(arguments), sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        normalized = str(arguments)
+    return f"{name}:{normalized}"
+
+
+def _tool_loop_failure_cause(name: str, arguments: Mapping[str, Any], result: Any) -> str | None:
+    """Return a stable failure class, including pip failures hidden by shell pipes."""
+    action = _tool_loop_action_key(name, arguments)
+    is_pip_install = action.startswith("run_command:pip-install:")
+    value: Any = result
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    if isinstance(value, Mapping):
+        parts = [
+            str(value.get(key) or "")
+            for key in ("message", "error", "stderr", "stdout", "detail")
+        ]
+        failed = value.get("ok") is False or bool(value.get("timed_out"))
+        exit_code = value.get("exit_code")
+        if exit_code is not None and exit_code != 0:
+            failed = True
+    else:
+        parts = [str(value or "")]
+        failed = bool(name == "run_command" and any(
+            term in parts[0].casefold()
+            for term in ("error:", "failed", "exception", "not found", "permission denied")
+        ))
+
+    output = "\n".join(parts).casefold()
+    # Shell pipelines can return zero even when pip itself failed. Recognize
+    # package-download blockers in the captured output in that special case.
+    if not failed and not is_pip_install:
+        return None
+
+    patterns = (
+        ("dns-resolution", r"temporary failure in name resolution|could not resolve|name or service not known|nodename nor servname|failed to resolve"),
+        ("network-unavailable", r"network is unreachable|no route to host|connection refused|connection reset|network is down"),
+        ("fontconfig", r"fontconfig[^\n]*(?:error|failed)|error.*fontconfig"),
+        ("timeout", r"timed out|timeout|timed_out"),
+        ("permission", r"permission denied|operation not permitted|access denied"),
+        ("missing-dependency", r"no module named|command not found|no such file or directory"),
+    )
+    for label, pattern in patterns:
+        if re.search(pattern, output):
+            return label
+    if not failed:
+        return None
+    if isinstance(value, Mapping) and value.get("exit_code") is not None:
+        return f"exit-code-{value.get('exit_code')}"
+    return (re.sub(r"\s+", " ", output).strip()[:180] or "tool-reported-failure")
+
+
+class _ToolLoopGuard:
+    """Stop repeated failed operations before an autonomous task spins indefinitely."""
+
+    def __init__(self, repeat_limit: int = 2) -> None:
+        self.repeat_limit = max(2, int(repeat_limit))
+        self._last_key: tuple[str, str] | None = None
+        self._repeats = 0
+
+    def observe(self, name: str, arguments: Mapping[str, Any], result: Any) -> dict[str, Any] | None:
+        cause = _tool_loop_failure_cause(name, arguments, result)
+        if cause is None:
+            self._last_key = None
+            self._repeats = 0
+            return None
+        key = (_tool_loop_action_key(name, arguments), cause)
+        if key == self._last_key:
+            self._repeats += 1
+        else:
+            self._last_key = key
+            self._repeats = 1
+        if self._repeats < self.repeat_limit:
+            return None
+        return {
+            "tool": name,
+            "action": key[0][:240],
+            "cause": cause,
+            "repeated_failures": self._repeats,
+        }
+
+
+def _tool_loop_error(detection: Mapping[str, Any]) -> AgentLoopError:
+    return AgentLoopError(
+        "Agent stopped after detecting the same failed operation twice "
+        f"({detection.get('tool')}: {detection.get('cause')}). "
+        "The operation was not retried again. Change the underlying environment or "
+        "choose a genuinely different approach before continuing."
+    )
 
 
 _MAX_RETAINED_TOOL_ARGUMENT_CHARS = 8_000
@@ -1942,6 +2058,7 @@ class Agent:
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
         incomplete_retries = 0
+        loop_guard = _ToolLoopGuard()
 
         for iteration in range(1, self.max_iterations + 1):
             if iteration > 1:
@@ -2030,8 +2147,11 @@ class Agent:
                 trace=trace_events, include_trace=trace, iteration=iteration,
             )
             tool_messages = self._archive_tool_messages(tool_messages)
+            loop_detection: dict[str, Any] | None = None
             for call, message in zip(response.tool_calls, tool_messages):
                 tool_result = message.get("content")
+                if loop_detection is None:
+                    loop_detection = loop_guard.observe(call.name, call.arguments_dict(), tool_result)
                 success, error = _tool_result_outcome(tool_result)
                 self._record_tool_event({
                     "name": call.name, "arguments": call.arguments_dict(),
@@ -2045,6 +2165,9 @@ class Agent:
             self._save_task_checkpoint_note()
             if self.session_id:
                 self.save()
+            if loop_detection is not None:
+                trace_events.append(AgentEvent("tool_loop_detected", loop_detection))
+                raise _tool_loop_error(loop_detection)
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
 
     def run_python(
@@ -2240,6 +2363,7 @@ class Agent:
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
         incomplete_retries = 0
+        loop_guard = _ToolLoopGuard()
 
         for iteration in range(1, self.max_iterations + 1):
             if iteration > 1:
@@ -2357,8 +2481,11 @@ class Agent:
                 )
             except Exception:
                 raise
+            loop_detection: dict[str, Any] | None = None
             for call, message in zip(response.tool_calls, tool_results):
                 tool_result = message.get("content")
+                if loop_detection is None:
+                    loop_detection = loop_guard.observe(call.name, call.arguments_dict(), tool_result)
                 success, error = _tool_result_outcome(tool_result)
                 self._record_tool_event({
                     "name": call.name, "arguments": call.arguments_dict(),
@@ -2376,6 +2503,12 @@ class Agent:
                 # Emit the tool events added since the last trace emission.
                 for event in trace_events[-(2 * len(tool_results)):]:
                     yield event
+            if loop_detection is not None:
+                event = AgentEvent("tool_loop_detected", loop_detection)
+                trace_events.append(event)
+                if trace:
+                    yield event
+                raise _tool_loop_error(loop_detection)
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
 
 
@@ -3368,6 +3501,7 @@ class AsyncAgent:
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
         incomplete_retries = 0
+        loop_guard = _ToolLoopGuard()
 
         for iteration in range(1, self.max_iterations + 1):
             if iteration > 1:
@@ -3454,6 +3588,7 @@ class AsyncAgent:
                         await self.save()
                 return result
 
+            loop_detection: dict[str, Any] | None = None
             for call in response.tool_calls:
                 if trace:
                     trace_events.append(AgentEvent("tool_call_started", {
@@ -3489,6 +3624,8 @@ class AsyncAgent:
                 await self._record_task_tool_result(
                     call.name, call.arguments_dict(), success, error
                 )
+                if loop_detection is None:
+                    loop_detection = loop_guard.observe(call.name, call.arguments_dict(), tool_message.get("content"))
                 pending_delta.append(tool_message)
                 if trace:
                     trace_events.append(AgentEvent("tool_call_completed", {
@@ -3503,6 +3640,9 @@ class AsyncAgent:
             await self._save_task_checkpoint_note()
             if self.session_id:
                 await self.save()
+            if loop_detection is not None:
+                trace_events.append(AgentEvent("tool_loop_detected", loop_detection))
+                raise _tool_loop_error(loop_detection)
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
 
     async def run_python(
@@ -3686,6 +3826,7 @@ class AsyncAgent:
         if trace:
             trace_events.append(AgentEvent("agent_started", {"prompt": prompt}))
         incomplete_retries = 0
+        loop_guard = _ToolLoopGuard()
 
         for iteration in range(1, self.max_iterations + 1):
             if iteration > 1:
@@ -3815,6 +3956,8 @@ class AsyncAgent:
                 await self._record_task_tool_result(
                     call.name, call.arguments_dict(), success, error
                 )
+                if loop_detection is None:
+                    loop_detection = loop_guard.observe(call.name, call.arguments_dict(), tool_message.get("content"))
                 pending_delta.append(tool_message)
                 if trace:
                     event = AgentEvent("tool_call_completed", {
@@ -3828,4 +3971,10 @@ class AsyncAgent:
             await self._save_task_checkpoint_note()
             if self.session_id:
                 await self.save()
+            if loop_detection is not None:
+                event = AgentEvent("tool_loop_detected", loop_detection)
+                trace_events.append(event)
+                if trace:
+                    yield event
+                raise _tool_loop_error(loop_detection)
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")

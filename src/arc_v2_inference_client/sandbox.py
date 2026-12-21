@@ -183,7 +183,7 @@ class Sandbox:
         return target.relative_to(self.workspace).as_posix() or "."
 
     @staticmethod
-    def _runtime_mounts() -> list[str]:
+    def _runtime_mounts(*, share_network: bool = False) -> list[str]:
         args: list[str] = []
         # Mount only runtime directories needed by common Linux executables.
         # Symlinked top-level paths (e.g. /bin -> usr/bin) are reproduced as
@@ -202,6 +202,24 @@ class Sandbox:
         args.extend(["--dir", "/etc", "--dir", "/etc/ssl", "--dir", "/etc/ssl/certs"])
         if Path("/etc/ssl/certs").is_dir():
             args.extend(["--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs"])
+        if share_network:
+            # --share-net shares the host network namespace, but DNS still needs
+            # the host resolver configuration. Bind only public resolver and
+            # name-service files; never expose the complete /etc directory.
+            for config in (
+                "/etc/resolv.conf",
+                "/etc/hosts",
+                "/etc/nsswitch.conf",
+                "/etc/gai.conf",
+                "/etc/host.conf",
+            ):
+                source = Path(config)
+                try:
+                    resolved = source.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if resolved.is_file():
+                    args.extend(["--ro-bind", str(resolved), config])
         return args
 
     def build_command(
@@ -234,10 +252,12 @@ class Sandbox:
             "--proc", "/proc",
             "--dev", "/dev",
             "--tmpfs", "/tmp",
+            # Mount resolver files before replacing /run with a private tmpfs:
+            # systemd-resolved often stores the real resolv.conf under /run.
+            *self._runtime_mounts(share_network=self.share_network),
             "--dir", "/run",
             "--dir", "/workspace",
             "--bind", str(self.workspace), "/workspace",
-            *self._runtime_mounts(),
             "--chdir", "/workspace" if guest_cwd == "." else f"/workspace/{guest_cwd}",
             "--clearenv",
             "--setenv", "HOME", "/tmp",
