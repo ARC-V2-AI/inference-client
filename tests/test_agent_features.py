@@ -1380,10 +1380,22 @@ def test_preflight_compacts_a_long_single_user_turn_and_keeps_recent_tool_cycle(
                     "safety_margin_tokens": 64, "context_window": 4096,
                     "remaining_tokens": 0, "fits": False,
                 })
+            if len(checks) == 2:
+                return httpx.Response(200, json={
+                    "prompt_tokens": 3600, "max_output_tokens": 256,
+                    "safety_margin_tokens": 64, "context_window": 4096,
+                    "remaining_tokens": 176, "fits": True,
+                })
+            if len(checks) == 3:
+                return httpx.Response(200, json={
+                    "prompt_tokens": 4000, "max_output_tokens": 256,
+                    "safety_margin_tokens": 64, "context_window": 4096,
+                    "remaining_tokens": 0, "fits": False,
+                })
             return httpx.Response(200, json={
-                "prompt_tokens": 1700, "max_output_tokens": 1024,
+                "prompt_tokens": 1700, "max_output_tokens": 256,
                 "safety_margin_tokens": 64, "context_window": 4096,
-                "remaining_tokens": 1300, "fits": True,
+                "remaining_tokens": 2064, "fits": True,
             })
         return httpx.Response(200, json={
             "id": "unused-summary",
@@ -1443,7 +1455,7 @@ def test_preflight_compacts_a_long_single_user_turn_and_keeps_recent_tool_cycle(
         reseeded = agent._preflight_context({"max_tool_call_tokens": 1024, "context_limit": 4096})
 
     assert reseeded is False  # no retained Runtime context was attached
-    assert len(checks) == 2  # original transcript and compacted candidate
+    assert len(checks) == 4  # original, adjusted reserve, then two compaction candidates
     assert agent.summary is not None
     assert agent.summary["summary_source"] == "deterministic_active_task_checkpoint"
     calls = [
