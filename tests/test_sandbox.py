@@ -66,4 +66,8 @@ def test_sandbox_shared_network_is_explicit_and_opt_in(tmp_path, monkeypatch):
     command = shared.build_command(["python3", "--version"])
     assert shared.status()["network"] == "shared with host"
     assert command.index("--share-net") > command.index("--unshare-all")
+    # Shared networking needs the host DNS/name-service files as well.
+    if sandbox_module.Path("/etc/resolv.conf").exists():
+        assert "/etc/resolv.conf" in command
+    assert "/etc/resolv.conf" not in isolated.build_command(["python3", "--version"])
     shared.close()
