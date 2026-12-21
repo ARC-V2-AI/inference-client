@@ -1255,3 +1255,115 @@ def test_agent_reset_releases_context_and_clears_task_scoped_state(tmp_path):
     assert agent.summary is None
     assert agent.notes.serialize()["notes"] == []
     assert agent.tool_events == []
+
+
+
+def test_agent_rechecks_context_before_each_tool_loop_iteration(tmp_path):
+    calls = []
+    preflights = []
+
+    @tool
+    def record_step(name: str) -> str:
+        calls.append(name)
+        return f"completed {name}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={})
+        index = sum(1 for item in calls if item.startswith("model-request"))
+        # Count model requests independently from tool execution.
+        body = json.loads(request.content)
+        request_index = len([item for item in calls if item.startswith("request-")])
+        calls.append(f"request-{request_index + 1}")
+        model_turn = request_index + 1
+        if model_turn <= 2:
+            name = f"step-{model_turn}"
+            return httpx.Response(200, json={
+                "id": f"tool-{model_turn}",
+                "choices": [{
+                    "message": {
+                        "role": "assistant", "content": None,
+                        "tool_calls": [{
+                            "id": f"call-{model_turn}", "type": "function",
+                            "function": {
+                                "name": "record_step",
+                                "arguments": json.dumps({"name": name}),
+                            },
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {},
+            })
+        return httpx.Response(200, json={
+            "id": "final",
+            "choices": [{
+                "message": {"role": "assistant", "content": "Task completed."},
+                "finish_reason": "stop",
+            }],
+            "usage": {},
+        })
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(
+            instructions="Use the provided tool.",
+            tools=[record_step],
+            memory=False,
+            enable_notes=True,
+            max_iterations=4,
+        )
+        original_preflight = agent._preflight_context
+
+        def observed_preflight(params=None):
+            preflights.append(len(agent.messages))
+            return False
+
+        agent._preflight_context = observed_preflight
+        result = agent.run("Complete two independent steps and verify them.")
+
+    assert result.text == "Task completed."
+    assert calls.count("request-1") == 1
+    assert calls.count("request-2") == 1
+    assert calls.count("request-3") == 1
+    assert calls.count("step-1") == 1
+    assert calls.count("step-2") == 1
+    assert len(preflights) == 3  # once before the request, then after each tool cycle
+    active = agent.task_state["active_task"]
+    assert active["status"] == "completed"
+    assert len(active["completed_steps"]) == 2
+
+
+def test_open_session_releases_persisted_runtime_context(tmp_path):
+    requests = []
+    context_id = "ctx-" + ("a" * 32)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"released": True})
+
+    class StoredSession:
+        def open(self, session_id):
+            return {
+                "schema_version": 1,
+                "session_id": session_id,
+                "messages": [
+                    {"role": "system", "content": "Keep the task safe."},
+                    {"role": "user", "content": "Previous session"},
+                ],
+                "runtime_context": {
+                    "context_id": context_id,
+                    "client_id": "client-from-previous-process",
+                    "session_id": session_id,
+                },
+            }
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        agent = client.agent(instructions="Keep the task safe.", memory=False)
+        agent.session_store = StoredSession()
+        agent.open_session("previous-session")
+
+    assert len(requests) == 1
+    assert requests[0].method == "DELETE"
+    assert requests[0].url.path.endswith(f"/runtime/contexts/{context_id}")
+    assert requests[0].headers["X-ARC-Client-ID"] == "client-from-previous-process"
+    assert agent.runtime_context is None
