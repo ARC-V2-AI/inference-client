@@ -1612,8 +1612,6 @@ def test_agent_can_expose_capabilities_just_in_time(tmp_path):
 
 
 def test_agent_refreshes_available_tools_after_harness_activation(tmp_path):
-    from arc_v2_inference_client import AgentLoopError
-
     observed_surfaces = []
     holder = {}
 
@@ -1688,6 +1686,7 @@ def test_agent_refreshes_available_tools_after_harness_activation(tmp_path):
             max_iterations=4,
         )
         holder["agent"] = agent
+        agent._preflight_context = lambda params=None: False
         agent.set_available_tools(["request_capability"])
         result = agent.run("Inspect the local preview.")
     assert result.text == "Preview inspected."
