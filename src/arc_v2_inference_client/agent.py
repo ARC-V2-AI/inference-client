@@ -1476,26 +1476,62 @@ class Agent:
             + json.dumps(validated, ensure_ascii=False, separators=(",", ":"))}
         candidate = protected + [summary_message] + recent
         check = self.client.context.check(candidate, **self._context_check_kwargs(request_overrides))
+        active_plan = None
         if check.fits is False:
-            raise ValueError("protected context, summary and recent turns still exceed the Runtime context window")
+            # First compact older user turns, then compact the active task's
+            # completed tool cycles if the retained four-turn window is still too large.
+            for keep_cycles in (2, 1):
+                plan = _active_tool_compaction_plan(
+                    candidate, self.task_state, self.tool_events,
+                    keep_recent_cycles=keep_cycles,
+                )
+                if plan is None:
+                    continue
+                candidate = plan["messages"]
+                check = self.client.context.check(
+                    candidate, **self._context_check_kwargs(request_overrides)
+                )
+                if check.fits is not False:
+                    active_plan = plan
+                    validated = plan["summary"]
+                    break
+        if check.fits is False:
+            raise ValueError(
+                "Protected instructions and the active task still exceed the Runtime context "
+                "window after conversation and tool-cycle compaction."
+            )
         self.summary = validated
         self.summary_versions.append({
             "version": len(self.summary_versions) + 1,
             "created_at": AgentEvent("summary_compaction").timestamp,
             "summary": copy.deepcopy(validated),
         })
+        if active_plan is not None:
+            active = self.task_state.setdefault("active_task", {})
+            active["checkpoint"] = copy.deepcopy(active_plan["checkpoint"])
+            active["compactions"] = int(active.get("compactions", 0)) + 1
+            active["updated_at"] = time.time()
+            self._save_task_checkpoint_note()
         self._messages = candidate
         if self.session_id:
             self.save()
         self._emit_local_event("context_compaction_completed", {
             "stage": "context", "status": "completed",
-            "archived_messages": len(old_messages),
+            "strategy": "conversation_and_active_task" if active_plan else "conversation",
+            "archived_messages": len(old_messages) + (
+                active_plan["archived_messages"] if active_plan else 0
+            ),
             "retained_messages": len(recent),
             "summary_source": validated.get("summary_source", "model"),
+            "prompt_tokens": check.prompt_tokens,
+            "context_window": check.context_window,
         })
-        return {"compacted": True, "archived_messages": len(old_messages),
-                "retained_messages": len(recent), "archive": archive,
-                "prompt_tokens": check.prompt_tokens, "fits": check.fits}
+        return {"compacted": True, "strategy": "conversation_and_active_task" if active_plan else "conversation",
+                "archived_messages": len(old_messages) + (
+                    active_plan["archived_messages"] if active_plan else 0
+                ), "retained_messages": len(recent), "archive": archive,
+                "prompt_tokens": check.prompt_tokens, "context_window": check.context_window,
+                "fits": check.fits}
 
     def run_subagent(self, prompt: str, *, instructions: str | None = None,
                      tools: Iterable[Any] = (), **kwargs: Any) -> dict[str, Any]:
@@ -2892,20 +2928,49 @@ class AsyncAgent:
             + json.dumps(validated, ensure_ascii=False, separators=(",", ":"))}
         candidate = protected + [summary_message] + recent
         check = await self.client.context.check(candidate, **self._context_check_kwargs(request_overrides))
+        active_plan = None
         if check.fits is False:
-            raise ValueError("protected context, summary and recent turns still exceed the Runtime context window")
+            for keep_cycles in (2, 1):
+                plan = _active_tool_compaction_plan(
+                    candidate, self.task_state, self.tool_events,
+                    keep_recent_cycles=keep_cycles,
+                )
+                if plan is None:
+                    continue
+                candidate = plan["messages"]
+                check = await self.client.context.check(
+                    candidate, **self._context_check_kwargs(request_overrides)
+                )
+                if check.fits is not False:
+                    active_plan = plan
+                    validated = plan["summary"]
+                    break
+        if check.fits is False:
+            raise ValueError(
+                "Protected instructions and the active task still exceed the Runtime context "
+                "window after conversation and tool-cycle compaction."
+            )
         self.summary = validated
         self.summary_versions.append({
             "version": len(self.summary_versions) + 1,
             "created_at": AgentEvent("summary_compaction").timestamp,
             "summary": copy.deepcopy(validated),
         })
+        if active_plan is not None:
+            active = self.task_state.setdefault("active_task", {})
+            active["checkpoint"] = copy.deepcopy(active_plan["checkpoint"])
+            active["compactions"] = int(active.get("compactions", 0)) + 1
+            active["updated_at"] = time.time()
+            await self._save_task_checkpoint_note()
         self._messages = candidate
         if self.session_id:
             await self.save()
-        return {"compacted": True, "archived_messages": len(old_messages),
-                "retained_messages": len(recent), "archive": archive,
-                "prompt_tokens": check.prompt_tokens, "fits": check.fits}
+        return {"compacted": True, "strategy": "conversation_and_active_task" if active_plan else "conversation",
+                "archived_messages": len(old_messages) + (
+                    active_plan["archived_messages"] if active_plan else 0
+                ), "retained_messages": len(recent), "archive": archive,
+                "prompt_tokens": check.prompt_tokens, "context_window": check.context_window,
+                "fits": check.fits}
 
     async def run_subagent(self, prompt: str, *, instructions: str | None = None,
                            tools: Iterable[Any] = (), **kwargs: Any) -> dict[str, Any]:
