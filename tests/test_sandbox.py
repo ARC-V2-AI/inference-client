@@ -87,12 +87,12 @@ def test_sandbox_pip_installs_into_persistent_workspace_user_site(tmp_path, monk
     }
 
     assert pairs["HOME"] == "/workspace/.arc-sandbox/home"
-    assert pairs["PYTHONUSERBASE"] == "/workspace/.arc-sandbox/python"
-    assert pairs["PIP_USER"] == "1"
+    assert pairs["VIRTUAL_ENV"] == "/workspace/.arc-sandbox/venv"
     assert pairs["PIP_CACHE_DIR"] == "/workspace/.arc-sandbox/pip-cache"
     assert pairs["TMPDIR"] == "/workspace/.arc-sandbox/tmp"
-    assert pairs["PATH"].startswith("/workspace/.arc-sandbox/python/bin:")
-    assert (tmp_path / ".arc-sandbox" / "python").is_dir()
+    assert pairs["PATH"].startswith("/workspace/.arc-sandbox/venv/bin:")
+    assert (tmp_path / ".arc-sandbox" / "venv" / "pyvenv.cfg").is_file()
+    assert (tmp_path / ".arc-sandbox" / "venv" / "bin" / "pip").is_file()
     assert (tmp_path / ".arc-sandbox" / "pip-cache").is_dir()
     sandbox.close()
 
@@ -100,13 +100,13 @@ def test_sandbox_pip_installs_into_persistent_workspace_user_site(tmp_path, monk
 def test_sandbox_package_environment_is_reused_by_new_sandbox_instance(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
     first = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
-    package_marker = first.python_user_base / "lib" / "python3.11" / "site-packages" / "example.pth"
+    package_marker = first.venv_dir / "lib" / "python3.11" / "site-packages" / "example.pth"
     package_marker.parent.mkdir(parents=True, exist_ok=True)
     package_marker.write_text("persistent", encoding="utf-8")
     first.close()
 
     second = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
-    assert (second.python_user_base / "lib" / "python3.11" / "site-packages" / "example.pth").read_text(encoding="utf-8") == "persistent"
+    assert (second.venv_dir / "lib" / "python3.11" / "site-packages" / "example.pth").read_text(encoding="utf-8") == "persistent"
     assert second.status()["package_environment"]["persistent"] is True
     second.close()
 
@@ -114,7 +114,7 @@ def test_sandbox_package_environment_is_reused_by_new_sandbox_instance(tmp_path,
 def test_sandbox_cache_cleanup_preserves_installed_packages(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
     sandbox = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
-    package_marker = sandbox.python_user_base / "lib" / "python3.11" / "site-packages" / "example.pth"
+    package_marker = sandbox.venv_dir / "lib" / "python3.11" / "site-packages" / "example.pth"
     package_marker.parent.mkdir(parents=True, exist_ok=True)
     package_marker.write_text("installed package", encoding="utf-8")
     cache_marker = sandbox.pip_cache_dir / "cache-entry"
