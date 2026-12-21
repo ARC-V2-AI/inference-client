@@ -1609,3 +1609,89 @@ def test_agent_can_expose_capabilities_just_in_time(tmp_path):
 
         with pytest.raises(ValueError, match="Unknown tools"):
             agent.set_available_tools(["not_registered"])
+
+
+def test_agent_refreshes_available_tools_after_harness_activation(tmp_path):
+    from arc_v2_inference_client import AgentLoopError
+
+    observed_surfaces = []
+    holder = {}
+
+    @tool
+    def request_capability(capability: str) -> dict:
+        if capability != "inspect":
+            return {"ok": False, "message": "Unsupported capability"}
+        holder["agent"].enable_tools(["browser_inspect"])
+        return {"ok": True, "enabled": "inspect"}
+
+    @tool
+    def browser_inspect(url: str) -> dict:
+        return {"ok": True, "url": url}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            payload = json.loads(request.content)
+            names = [
+                item["function"]["name"]
+                for item in payload.get("tools", [])
+            ]
+            observed_surfaces.append(names)
+            turn = len(observed_surfaces)
+            if turn == 1:
+                call = {
+                    "id": "call-enable-inspect", "type": "function",
+                    "function": {
+                        "name": "request_capability",
+                        "arguments": json.dumps({"capability": "inspect"}),
+                    },
+                }
+                return httpx.Response(200, json={
+                    "id": "turn-1",
+                    "choices": [{"message": {
+                        "role": "assistant", "content": None, "tool_calls": [call],
+                    }, "finish_reason": "tool_calls"}],
+                    "usage": {},
+                })
+            if turn == 2:
+                assert "browser_inspect" in names
+                call = {
+                    "id": "call-inspect", "type": "function",
+                    "function": {
+                        "name": "browser_inspect",
+                        "arguments": json.dumps({"url": "http://localhost:3000"}),
+                    },
+                }
+                return httpx.Response(200, json={
+                    "id": "turn-2",
+                    "choices": [{"message": {
+                        "role": "assistant", "content": None, "tool_calls": [call],
+                    }, "finish_reason": "tool_calls"}],
+                    "usage": {},
+                })
+            return httpx.Response(200, json={
+                "id": "turn-3",
+                "choices": [{"message": {
+                    "role": "assistant", "content": "Preview inspected.",
+                }, "finish_reason": "stop"}],
+                "usage": {},
+            })
+        return httpx.Response(200, json={})
+
+    with InferenceClient(
+        config=_config(tmp_path), transport=httpx.MockTransport(handler)
+    ) as client:
+        agent = client.agent(
+            instructions="Use only currently exposed capabilities.",
+            tools=[request_capability, browser_inspect],
+            memory=False,
+            enable_notes=False,
+            max_iterations=4,
+        )
+        holder["agent"] = agent
+        agent.set_available_tools(["request_capability"])
+        result = agent.run("Inspect the local preview.")
+    assert result.text == "Preview inspected."
+    assert len(observed_surfaces) == 3
+    assert observed_surfaces[0] == ["request_capability"]
+    assert "browser_inspect" in observed_surfaces[1]
+    assert "browser_inspect" in observed_surfaces[2]
