@@ -72,3 +72,67 @@ def test_sandbox_shared_network_is_explicit_and_opt_in(tmp_path, monkeypatch):
     if sandbox_module.Path("/etc/resolv.conf").exists():
         assert "/etc/resolv.conf" in command
     shared.close()
+
+
+
+def test_sandbox_pip_installs_into_persistent_workspace_user_site(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
+    sandbox = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
+
+    command = sandbox.build_command("python3 -m pip install requests")
+    pairs = {
+        command[index + 1]: command[index + 2]
+        for index, value in enumerate(command[:-2])
+        if value == "--setenv"
+    }
+
+    assert pairs["HOME"] == "/workspace/.arc-sandbox/home"
+    assert pairs["PYTHONUSERBASE"] == "/workspace/.arc-sandbox/python"
+    assert pairs["PIP_USER"] == "1"
+    assert pairs["PIP_CACHE_DIR"] == "/workspace/.arc-sandbox/pip-cache"
+    assert pairs["TMPDIR"] == "/workspace/.arc-sandbox/tmp"
+    assert pairs["PATH"].startswith("/workspace/.arc-sandbox/python/bin:")
+    assert (tmp_path / ".arc-sandbox" / "python").is_dir()
+    assert (tmp_path / ".arc-sandbox" / "pip-cache").is_dir()
+    sandbox.close()
+
+
+def test_sandbox_package_environment_is_reused_by_new_sandbox_instance(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
+    first = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
+    package_marker = first.python_user_base / "lib" / "python3.11" / "site-packages" / "example.pth"
+    package_marker.parent.mkdir(parents=True, exist_ok=True)
+    package_marker.write_text("persistent", encoding="utf-8")
+    first.close()
+
+    second = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
+    assert (second.python_user_base / "lib" / "python3.11" / "site-packages" / "example.pth").read_text(encoding="utf-8") == "persistent"
+    assert second.status()["package_environment"]["persistent"] is True
+    second.close()
+
+
+def test_sandbox_cache_cleanup_preserves_installed_packages(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
+    sandbox = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
+    package_marker = sandbox.python_user_base / "lib" / "python3.11" / "site-packages" / "example.pth"
+    package_marker.parent.mkdir(parents=True, exist_ok=True)
+    package_marker.write_text("installed package", encoding="utf-8")
+    cache_marker = sandbox.pip_cache_dir / "cache-entry"
+    cache_marker.write_text("download cache", encoding="utf-8")
+
+    result = sandbox.clear_package_cache()
+
+    assert result["cache_cleared"] is True
+    assert result["installed_packages_preserved"] is True
+    assert package_marker.read_text(encoding="utf-8") == "installed package"
+    assert not cache_marker.exists()
+    sandbox.close()
+
+
+def test_sandbox_rejects_symlinked_package_state_outside_workspace(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    (tmp_path / ".arc-sandbox").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(SandboxConfigurationError):
+        Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
