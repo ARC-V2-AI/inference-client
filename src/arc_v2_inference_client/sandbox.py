@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import venv
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -147,12 +148,10 @@ class Sandbox:
         state_dir.chmod(0o700)
         self.state_dir = state_dir
         self.home_dir = state_dir / "home"
-        self.python_user_base = state_dir / "python"
+        self.venv_dir = state_dir / "venv"
         self.pip_cache_dir = state_dir / "pip-cache"
         self.temp_path = state_dir / "tmp"
-        for directory in (
-            self.home_dir, self.python_user_base, self.pip_cache_dir, self.temp_path,
-        ):
+        for directory in (self.home_dir, self.pip_cache_dir, self.temp_path):
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             resolved_directory = directory.resolve()
             if not resolved_directory.is_relative_to(self.workspace):
@@ -160,6 +159,24 @@ class Sandbox:
                     f"Sandbox directory escaped workspace: {directory.name}"
                 )
             directory.chmod(0o700)
+        venv_python = self.venv_dir / "bin" / "python"
+        venv_pip = self.venv_dir / "bin" / "pip"
+        venv_config = self.venv_dir / "pyvenv.cfg"
+        if not (venv_python.exists() and venv_pip.exists() and venv_config.is_file()):
+            if self.venv_dir.exists():
+                shutil.rmtree(self.venv_dir)
+            try:
+                venv.EnvBuilder(with_pip=True, clear=False, symlinks=True).create(self.venv_dir)
+            except Exception as exc:
+                raise SandboxConfigurationError(
+                    "Could not initialize the persistent workspace Python environment. "
+                    "Ensure this ARC Python installation includes venv/ensurepip: "
+                    f"{type(exc).__name__}: {str(exc)[:240]}"
+                ) from exc
+        resolved_venv = self.venv_dir.resolve()
+        if not resolved_venv.is_relative_to(self.workspace):
+            raise SandboxConfigurationError("The package virtual environment escaped the workspace.")
+        self.venv_dir.chmod(0o700)
         # Cache is disposable. Keep installed packages, but reclaim a runaway
         # download/build cache automatically instead of deleting the environment.
         if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
@@ -218,10 +235,10 @@ class Sandbox:
                 "workspace": str(self.workspace),
                 "network": "shared with host" if self.share_network else "disabled",
                 "package_environment": {
-                    "path": f"/workspace/{_SANDBOX_STATE_DIR}/python",
+                    "path": f"/workspace/{_SANDBOX_STATE_DIR}/venv",
                     "persistent": True,
-                    "pip_user_install": True,
-                    "installed_bytes": self._directory_size(self.python_user_base),
+                    "virtual_environment": True,
+                    "installed_bytes": self._directory_size(self.venv_dir),
                     "pip_cache_bytes": self._directory_size(self.pip_cache_dir),
                     "pip_cache_limit_bytes": _PIP_CACHE_MAX_BYTES,
                 },
@@ -329,17 +346,17 @@ class Sandbox:
             "--bind", str(self.workspace), "/workspace",
             "--chdir", "/workspace" if guest_cwd == "." else f"/workspace/{guest_cwd}",
             "--clearenv",
-            # Keep each bwrap invocation isolated while persisting Python user
-            # packages and pip's cache inside the selected workspace.
+            # Keep each invocation isolated while reusing one workspace-scoped
+            # virtual environment. PATH makes both "python" and "pip" resolve
+            # to that venv without requiring an extra tool or shell activation.
             "--setenv", "HOME", f"/workspace/{_SANDBOX_STATE_DIR}/home",
             "--setenv", "TMPDIR", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
             "--setenv", "TMP", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
             "--setenv", "TEMP", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
-            "--setenv", "PYTHONUSERBASE", f"/workspace/{_SANDBOX_STATE_DIR}/python",
-            "--setenv", "PIP_USER", "1",
+            "--setenv", "VIRTUAL_ENV", f"/workspace/{_SANDBOX_STATE_DIR}/venv",
             "--setenv", "PIP_CACHE_DIR", f"/workspace/{_SANDBOX_STATE_DIR}/pip-cache",
             "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1",
-            "--setenv", "PATH", f"/workspace/{_SANDBOX_STATE_DIR}/python/bin:/usr/local/bin:/usr/bin:/bin",
+            "--setenv", "PATH", f"/workspace/{_SANDBOX_STATE_DIR}/venv/bin:/usr/local/bin:/usr/bin:/bin",
             "--setenv", "LANG", "C.UTF-8",
         ]
         if self.share_network:
