@@ -222,7 +222,7 @@ class Sandbox:
             expected = f"#!{sandbox_python}"
             if lines[0] != expected:
                 lines[0] = expected
-                launcher.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
+                launcher.write_text("\n".join(lines) + "\n", encoding="utf-8")
             launcher.chmod(0o700)
 
     @staticmethod
