@@ -1824,3 +1824,48 @@ def test_task_phase_and_focus_state_survive_agent_state_restore(tmp_path):
     assert active["phase"] == "verify"
     assert active["next_action"] == "Run final checks"
     assert active["failed_attempts"][0]["reason"] == "first failure"
+
+
+
+def test_success_does_not_clear_a_different_blocked_task_family():
+    from arc_v2_inference_client.agent import (
+        _ensure_active_task, _record_task_tool_result_state, _task_retry_blocker,
+    )
+
+    state = {}
+    _ensure_active_task(state, "Build and verify a local website")
+    browser_args = {"url": "http://127.0.0.1:8000"}
+    git_args = {"path": "."}
+    for _ in range(2):
+        _record_task_tool_result_state(
+            state, "browser_inspect", browser_args,
+            {"ok": False, "message": "Chromium missing"},
+            False, "Chromium missing",
+        )
+    for _ in range(2):
+        _record_task_tool_result_state(
+            state, "git_status", git_args,
+            {"ok": False, "message": "Repository unavailable"},
+            False, "Repository unavailable",
+        )
+
+    _record_task_tool_result_state(
+        state, "read_file", {"path": "index.html"},
+        {"ok": True, "content": "<html/>"}, True, None,
+    )
+
+    assert _task_retry_blocker(state, "browser_inspect", browser_args) is not None
+    assert _task_retry_blocker(state, "git_status", git_args) is not None
+    assert state["active_task"]["focus_guard"]["status"] == "blocked"
+
+
+def test_begin_task_is_public_for_harness_preflight():
+    from arc_v2_inference_client import InferenceClient
+
+    client = InferenceClient("http://127.0.0.1:7842")
+    agent = client.agent(instructions="test", tools=[])
+    agent.begin_task("Create a website")
+    active = agent.task_state["active_task"]
+    assert active["goal"] == "Create a website"
+    assert active["phase"] == "understand"
+    client.close()
