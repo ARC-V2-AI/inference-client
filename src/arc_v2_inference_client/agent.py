@@ -2098,7 +2098,6 @@ class Agent:
         self._pending_context_messages = []
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
-        tool_definitions = [spec.definition() for spec in self.available_tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
@@ -2107,6 +2106,9 @@ class Agent:
         loop_guard = _ToolLoopGuard()
 
         for iteration in range(1, self.max_iterations + 1):
+            # Rebuild definitions at each model turn: tool execution may have
+            # activated or retired capabilities through the local harness.
+            tool_definitions = [spec.definition() for spec in self.available_tools.values()]
             if iteration > 1:
                 context_reseeded = self._preflight_context(params)
                 if context_reseeded:
@@ -2403,7 +2405,6 @@ class Agent:
             else self._pending_context_messages + [user_message]
         )
         self._pending_context_messages = []
-        tool_definitions = [spec.definition() for spec in self.available_tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
@@ -2412,6 +2413,9 @@ class Agent:
         loop_guard = _ToolLoopGuard()
 
         for iteration in range(1, self.max_iterations + 1):
+            # Rebuild definitions at each model turn: tool execution may have
+            # activated or retired capabilities through the local harness.
+            tool_definitions = [spec.definition() for spec in self.available_tools.values()]
             if iteration > 1:
                 context_reseeded = self._preflight_context(params)
                 if context_reseeded:
@@ -3587,7 +3591,6 @@ class AsyncAgent:
         self._pending_context_messages = []
         if response_model is not None:
             params.setdefault("response_format", {"type": "json_object"})
-        tool_definitions = [spec.definition() for spec in self.available_tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
@@ -3596,6 +3599,9 @@ class AsyncAgent:
         loop_guard = _ToolLoopGuard()
 
         for iteration in range(1, self.max_iterations + 1):
+            # Rebuild definitions at each model turn: tool execution may have
+            # activated or retired capabilities through the local harness.
+            tool_definitions = [spec.definition() for spec in self.available_tools.values()]
             if iteration > 1:
                 context_reseeded = await self._preflight_context(params)
                 if context_reseeded:
@@ -3912,7 +3918,6 @@ class AsyncAgent:
             else self._pending_context_messages + [user_message]
         )
         self._pending_context_messages = []
-        tool_definitions = [spec.definition() for spec in self.available_tools.values()]
         trace_events = _TraceEvents(trace, lambda event: _enqueue_event(self.event_callback, event))
         trace_events.append(AgentEvent("user_message_submitted", {"prompt": prompt}))
         if trace:
@@ -3921,6 +3926,9 @@ class AsyncAgent:
         loop_guard = _ToolLoopGuard()
 
         for iteration in range(1, self.max_iterations + 1):
+            # Rebuild definitions at each model turn: tool execution may have
+            # activated or retired capabilities through the local harness.
+            tool_definitions = [spec.definition() for spec in self.available_tools.values()]
             if iteration > 1:
                 context_reseeded = await self._preflight_context(params)
                 if context_reseeded:
