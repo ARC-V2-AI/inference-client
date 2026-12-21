@@ -1130,3 +1130,23 @@ def test_agent_run_python_falls_back_to_native_tools_for_plain_text_response(tmp
     assert len(chat_requests) == 2
     assert all("tool-code/validate" not in str(item) for item in chat_requests)
     assert any(event.get("type") == "python_program_fallback_to_native" for event in agent.tool_events)
+
+
+
+def test_audio_transcription_forwards_selected_language_and_architecture(tmp_path):
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "text": "Qwen, llama.cpp und Python.", "language": "de",
+            "provider": "moonshine", "sample_rate": 16000, "duration_s": 1.0,
+        })
+
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(handler)) as client:
+        result = client.audio.transcribe(
+            b"fake wav bytes", language="de", architecture="small-streaming"
+        )
+    assert result.text == "Qwen, llama.cpp und Python."
+    assert seen[0]["language"] == "de"
+    assert seen[0]["architecture"] == "small-streaming"

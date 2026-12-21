@@ -69,6 +69,7 @@ class AudioResource:
         audio: bytes | bytearray | memoryview | str | PathLike[str],
         *,
         language: str | None = None,
+        architecture: str | None = None,
     ) -> AudioTranscriptionResult:
         """Transcribe a local audio file or byte payload to plain text."""
         payload, filename = _read_audio_source(audio)
@@ -78,6 +79,8 @@ class AudioResource:
         }
         if language is not None:
             request["language"] = language
+        if architecture is not None:
+            request["architecture"] = architecture
         result = self.client.request("POST", "audio/transcriptions", json_body=request)
         return _transcription_result(result)
 
