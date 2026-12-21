@@ -971,6 +971,7 @@ class Agent:
         if compaction_recent_turns < 1 or compaction_summary_tokens < 64:
             raise ValueError("compaction_recent_turns must be positive and compaction_summary_tokens >= 64")
         self.compaction_enabled = bool(compaction_enabled)
+        self._compaction_requested = False
         self.compaction_threshold = float(compaction_threshold)
         self.compaction_recent_turns = int(compaction_recent_turns)
         self.compaction_summary_tokens = int(compaction_summary_tokens)
@@ -1064,6 +1065,7 @@ class Agent:
         self.memory_warning = None
         self._cancel_event.clear()
         self._cancelled = False
+        self._compaction_requested = False
 
     def export_state(self) -> dict[str, Any]:
         return {
@@ -1694,9 +1696,36 @@ class Agent:
                             "stage": "context_lifecycle", "status": "failed", "reason": self.context_warning,
                         })
 
+    def request_compaction(self) -> None:
+        """Queue a safe compaction at the next completed Agent iteration boundary."""
+        if not self.compaction_enabled:
+            raise AgentLoopError("Context compaction is disabled for this Agent.")
+        self._compaction_requested = True
+        self._emit_local_event("context_manual_compaction_requested", {
+            "stage": "context", "status": "queued",
+            "message": "Compaction will run at the next safe tool-cycle boundary.",
+        })
+
+    def compact_now(self, request_overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Run the Context Governor immediately while the Agent is idle."""
+        before = len(self.archived_transcripts)
+        params = {key: value for key, value in self.defaults.items() if value is not None}
+        if request_overrides:
+            params.update(request_overrides)
+        self.request_compaction()
+        reseeded = self._preflight_context(params)
+        compacted = len(self.archived_transcripts) > before
+        return {
+            "compacted": compacted,
+            "runtime_context_reseeded": reseeded,
+            "archive": self.archived_transcripts[-1] if compacted else None,
+            "reason": None if compacted else "No complete history/tool cycles can be safely compacted yet.",
+        }
+
     def _preflight_context(self, request_overrides: Mapping[str, Any] | None = None) -> bool:
         """Inspect and fit every inference iteration, not only the first user turn."""
         if not self.compaction_enabled:
+            self._compaction_requested = False
             return False
         try:
             check = self.client.context.check(self._messages, **self._context_check_kwargs(request_overrides))
@@ -1732,8 +1761,10 @@ class Agent:
             "fits": check.fits,
             "compaction_approaching": utilization >= 0.60,
         })
-        if check.fits is not False and utilization < self.compaction_threshold:
+        manual_requested = self._compaction_requested
+        if check.fits is not False and utilization < self.compaction_threshold and not manual_requested:
             return False
+        self._compaction_requested = False
         self._emit_local_event("context_compaction_started", {
             "stage": "context", "status": "running",
             "prompt_tokens": int(prompt_tokens),
@@ -1760,6 +1791,11 @@ class Agent:
                     "No complete tool cycles were available to compact; shorten the newest request "
                     "or raise the Runtime context window."
                 )
+            if manual_requested:
+                self._emit_local_event("context_manual_compaction_unavailable", {
+                    "stage": "context", "status": "warning",
+                    "message": "No complete old turns or tool cycles are available to compact.",
+                })
             return False
         if self.runtime_context is None:
             return False
@@ -2374,6 +2410,7 @@ class AsyncAgent:
         if compaction_recent_turns < 1 or compaction_summary_tokens < 64:
             raise ValueError("compaction_recent_turns must be positive and compaction_summary_tokens >= 64")
         self.compaction_enabled = bool(compaction_enabled)
+        self._compaction_requested = False
         self.compaction_threshold = float(compaction_threshold)
         self.compaction_recent_turns = int(compaction_recent_turns)
         self.compaction_summary_tokens = int(compaction_summary_tokens)
@@ -2439,6 +2476,7 @@ class AsyncAgent:
         self.notes.clear()
         self.context_warning = None
         self.memory_warning = None
+        self._compaction_requested = False
 
     async def areset(self) -> None:
         context = self.runtime_context
@@ -3044,9 +3082,36 @@ class AsyncAgent:
                             "stage": "context_lifecycle", "status": "failed", "reason": self.context_warning,
                         })
 
+    def request_compaction(self) -> None:
+        """Queue a safe compaction at the next completed Agent iteration boundary."""
+        if not self.compaction_enabled:
+            raise AgentLoopError("Context compaction is disabled for this Agent.")
+        self._compaction_requested = True
+        self._emit_local_event("context_manual_compaction_requested", {
+            "stage": "context", "status": "queued",
+            "message": "Compaction will run at the next safe tool-cycle boundary.",
+        })
+
+    async def compact_now(self, request_overrides: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Run the Context Governor immediately while the Agent is idle."""
+        before = len(self.archived_transcripts)
+        params = {key: value for key, value in self.defaults.items() if value is not None}
+        if request_overrides:
+            params.update(request_overrides)
+        self.request_compaction()
+        reseeded = await self._preflight_context(params)
+        compacted = len(self.archived_transcripts) > before
+        return {
+            "compacted": compacted,
+            "runtime_context_reseeded": reseeded,
+            "archive": self.archived_transcripts[-1] if compacted else None,
+            "reason": None if compacted else "No complete history/tool cycles can be safely compacted yet.",
+        }
+
     async def _preflight_context(self, request_overrides: Mapping[str, Any] | None = None) -> bool:
         """Async context preflight and output-budget fitting for every generation."""
         if not self.compaction_enabled:
+            self._compaction_requested = False
             return False
         try:
             check = await self.client.context.check(
@@ -3083,8 +3148,10 @@ class AsyncAgent:
             "fits": check.fits,
             "compaction_approaching": utilization >= 0.60,
         })
-        if check.fits is not False and utilization < self.compaction_threshold:
+        manual_requested = self._compaction_requested
+        if check.fits is not False and utilization < self.compaction_threshold and not manual_requested:
             return False
+        self._compaction_requested = False
         result = await self.compact(
             keep_recent_turns=self.compaction_recent_turns,
             max_summary_tokens=self.compaction_summary_tokens,
@@ -3097,6 +3164,11 @@ class AsyncAgent:
                     "No complete tool cycles were available to compact; shorten the newest request "
                     "or raise the Runtime context window."
                 )
+            if manual_requested:
+                self._emit_local_event("context_manual_compaction_unavailable", {
+                    "stage": "context", "status": "warning",
+                    "message": "No complete old turns or tool cycles are available to compact.",
+                })
             return False
         if self.runtime_context is None:
             return False
