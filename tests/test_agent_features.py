@@ -1739,3 +1739,133 @@ def test_agent_loop_guard_resets_browser_family_after_success():
         "run_command", {"command": "pip install playwright"},
         json.dumps({"ok": False, "exit_code": 1, "stderr": "Network unreachable"}),
     ) is None
+
+
+
+def test_task_ledger_persists_phases_and_failed_attempts():
+    from arc_v2_inference_client.agent import (
+        _ensure_active_task, _record_task_tool_result_state, _set_active_task_phase,
+    )
+
+    state = {}
+    task = _ensure_active_task(state, "Build and verify a local website")
+    assert task["phase"] == "understand"
+    assert task["schema_version"] == 2
+    _set_active_task_phase(state, "implement", next_action="Create the landing page")
+    assert task["phase"] == "implement"
+    assert task["next_action"] == "Create the landing page"
+    first = _record_task_tool_result_state(
+        state, "browser_inspect", {"url": "http://127.0.0.1:8000"},
+        {"ok": False, "message": "Host Chromium is unavailable"},
+        False, "Host Chromium is unavailable",
+    )
+    second = _record_task_tool_result_state(
+        state, "browser_inspect", {"url": "http://127.0.0.1:8000"},
+        {"ok": False, "message": "Host Chromium is unavailable"},
+        False, "Host Chromium is unavailable",
+    )
+    assert first is None
+    assert second is not None and second["status"] == "blocked"
+    assert len(task["failed_attempts"]) == 2
+
+
+def test_task_focus_guard_blocks_retry_across_agent_turns():
+    from arc_v2_inference_client.agent import (
+        _ensure_active_task, _record_task_tool_result_state, _task_retry_blocker,
+    )
+
+    state = {}
+    _ensure_active_task(state, "Inspect a website")
+    args = {"url": "http://127.0.0.1:8000", "viewport": "desktop"}
+    for _ in range(2):
+        _record_task_tool_result_state(
+            state, "browser_inspect", args,
+            {"ok": False, "message": "Chromium missing"},
+            False, "Chromium missing",
+        )
+    blocked = _task_retry_blocker(state, "browser_inspect", args)
+    assert blocked is not None and blocked["blocked"] is True
+    assert "Do not repeat" in blocked["next_step"]
+
+
+def test_successful_prerequisite_clears_task_focus_block():
+    from arc_v2_inference_client.agent import (
+        _ensure_active_task, _record_task_tool_result_state, _task_retry_blocker,
+    )
+
+    state = {}
+    _ensure_active_task(state, "Inspect a website")
+    args = {"url": "http://127.0.0.1:8000"}
+    for _ in range(2):
+        _record_task_tool_result_state(
+            state, "browser_inspect", args,
+            {"ok": False, "message": "Chromium missing"},
+            False, "Chromium missing",
+        )
+    _record_task_tool_result_state(
+        state, "run_command", {"command": "python -m pip install playwright"},
+        {"ok": True, "stdout": "installed"}, True, None,
+    )
+    assert _task_retry_blocker(state, "browser_inspect", args) is None
+
+
+def test_task_phase_and_focus_state_survive_agent_state_restore(tmp_path):
+    from arc_v2_inference_client.agent import _ensure_active_task, _set_active_task_phase
+
+    client = InferenceClient("http://127.0.0.1:7842", config=_config(tmp_path))
+    agent = client.agent(instructions="test", tools=[])
+    task = _ensure_active_task(agent.task_state, "Build a project")
+    _set_active_task_phase(agent.task_state, "verify", next_action="Run final checks")
+    task["failed_attempts"].append({"tool": "run_command", "reason": "first failure"})
+    state = agent.export_state()
+    restored = client.agent(instructions="test", tools=[])
+    restored.restore_state(state)
+    active = restored.task_state["active_task"]
+    assert active["phase"] == "verify"
+    assert active["next_action"] == "Run final checks"
+    assert active["failed_attempts"][0]["reason"] == "first failure"
+
+
+
+def test_success_does_not_clear_a_different_blocked_task_family():
+    from arc_v2_inference_client.agent import (
+        _ensure_active_task, _record_task_tool_result_state, _task_retry_blocker,
+    )
+
+    state = {}
+    _ensure_active_task(state, "Build and verify a local website")
+    browser_args = {"url": "http://127.0.0.1:8000"}
+    git_args = {"path": "."}
+    for _ in range(2):
+        _record_task_tool_result_state(
+            state, "browser_inspect", browser_args,
+            {"ok": False, "message": "Chromium missing"},
+            False, "Chromium missing",
+        )
+    for _ in range(2):
+        _record_task_tool_result_state(
+            state, "git_status", git_args,
+            {"ok": False, "message": "Repository unavailable"},
+            False, "Repository unavailable",
+        )
+
+    _record_task_tool_result_state(
+        state, "read_file", {"path": "index.html"},
+        {"ok": True, "content": "<html/>"}, True, None,
+    )
+
+    assert _task_retry_blocker(state, "browser_inspect", browser_args) is not None
+    assert _task_retry_blocker(state, "git_status", git_args) is not None
+    assert state["active_task"]["focus_guard"]["status"] == "blocked"
+
+
+def test_begin_task_is_public_for_harness_preflight():
+    from arc_v2_inference_client import InferenceClient
+
+    client = InferenceClient("http://127.0.0.1:7842")
+    agent = client.agent(instructions="test", tools=[])
+    agent.begin_task("Create a website")
+    active = agent.task_state["active_task"]
+    assert active["goal"] == "Create a website"
+    assert active["phase"] == "understand"
+    client.close()

@@ -88,6 +88,8 @@ _RESERVED_ENV = {
     "PATH", "HOME", "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH",
     "PYTHONHOME", "BASH_ENV", "ENV",
 }
+_SANDBOX_STATE_DIR = ".arc-sandbox"
+_PIP_CACHE_MAX_BYTES = 512 * 1024 * 1024
 
 
 class Sandbox:
@@ -115,6 +117,7 @@ class Sandbox:
         self.workspace.mkdir(parents=True, exist_ok=True)
         if not self.workspace.is_dir():
             raise SandboxConfigurationError("workspace must be a directory")
+        self._prepare_package_environment()
         self.limits = limits or SandboxLimits()
         self.bwrap_path = bwrap_path or shutil.which("bwrap")
         if not self.bwrap_path:
@@ -131,6 +134,149 @@ class Sandbox:
         self._processes: dict[str, _ProcessRecord] = {}
         self._lock = threading.RLock()
         self._closed = False
+
+    def _prepare_package_environment(self) -> None:
+        """Create persistent, workspace-scoped locations for pip and Python user installs."""
+        state_dir = self.workspace / _SANDBOX_STATE_DIR
+        resolved = state_dir.resolve()
+        if not resolved.is_relative_to(self.workspace):
+            raise SandboxConfigurationError(
+                "The sandbox state directory must remain inside the selected workspace."
+            )
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state_dir.chmod(0o700)
+        self.state_dir = state_dir
+        self.home_dir = state_dir / "home"
+        self.venv_dir = state_dir / "venv"
+        self.pip_cache_dir = state_dir / "pip-cache"
+        self.temp_path = state_dir / "tmp"
+        for directory in (self.home_dir, self.pip_cache_dir, self.temp_path):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            resolved_directory = directory.resolve()
+            if not resolved_directory.is_relative_to(self.workspace):
+                raise SandboxConfigurationError(
+                    f"Sandbox directory escaped workspace: {directory.name}"
+                )
+            directory.chmod(0o700)
+        self._ensure_virtual_environment()
+        self._repair_pip_launchers()
+        # Cache is disposable. Keep installed packages, but reclaim a runaway
+        # download/build cache automatically instead of deleting the environment.
+        if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
+            self.clear_package_cache()
+
+    def _ensure_virtual_environment(self) -> None:
+        """Create a workspace venv from the system Python mounted inside bubblewrap."""
+        venv_python = self.venv_dir / "bin" / "python"
+        venv_pip = self.venv_dir / "bin" / "pip"
+        venv_config = self.venv_dir / "pyvenv.cfg"
+        if not (venv_python.is_file() and venv_pip.is_file() and venv_config.is_file()):
+            if self.venv_dir.exists():
+                shutil.rmtree(self.venv_dir)
+            base_python = next(
+                (
+                    candidate for candidate in (Path("/usr/bin/python3"), Path("/usr/bin/python"))
+                    if candidate.is_file() and os.access(candidate, os.X_OK)
+                ),
+                None,
+            )
+            if base_python is None:
+                raise SandboxConfigurationError(
+                    "The sandbox needs /usr/bin/python3 (or /usr/bin/python) to create its "
+                    "persistent workspace environment. Install the system Python package first."
+                )
+            try:
+                completed = subprocess.run(
+                    [str(base_python), "-m", "venv", "--copies", str(self.venv_dir)],
+                    capture_output=True, text=True, timeout=120, check=False,
+                )
+                if completed.returncode != 0:
+                    detail = (completed.stderr or completed.stdout or "venv creation failed").strip()
+                    raise SandboxConfigurationError(
+                        f"Could not initialize the sandbox Python environment: {detail[:500]}"
+                    )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise SandboxConfigurationError(
+                    "Could not initialize the persistent workspace Python environment: "
+                    f"{type(exc).__name__}: {str(exc)[:240]}"
+                ) from exc
+        resolved_venv = self.venv_dir.resolve()
+        if not resolved_venv.is_relative_to(self.workspace):
+            raise SandboxConfigurationError("The package virtual environment escaped the workspace.")
+        self.venv_dir.chmod(0o700)
+
+    def _repair_pip_launchers(self) -> None:
+        """Rewrite pip entry-point shebangs for the sandbox's /workspace mount path."""
+        sandbox_python = f"/workspace/{_SANDBOX_STATE_DIR}/venv/bin/python"
+        bin_dir = self.venv_dir / "bin"
+        for launcher in bin_dir.glob("pip*"):
+            if not launcher.is_file():
+                continue
+            try:
+                contents = launcher.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            lines = contents.splitlines()
+            if not lines or not lines[0].startswith("#!"):
+                continue
+            expected = f"#!{sandbox_python}"
+            if lines[0] != expected:
+                lines[0] = expected
+                launcher.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            launcher.chmod(0o700)
+
+    @staticmethod
+    def _directory_size(path: Path) -> int:
+        total = 0
+        for root, dirs, files in os.walk(path, followlinks=False):
+            dirs[:] = [name for name in dirs if not (Path(root) / name).is_symlink()]
+            for name in files:
+                candidate = Path(root) / name
+                try:
+                    if not candidate.is_symlink():
+                        total += candidate.stat().st_size
+                except OSError:
+                    continue
+        return total
+
+    def clear_package_cache(self) -> dict[str, int | str]:
+        """Clear only pip's download/build cache; installed user packages are preserved."""
+        before = self._directory_size(self.pip_cache_dir) if self.pip_cache_dir.exists() else 0
+        if self.pip_cache_dir.exists():
+            shutil.rmtree(self.pip_cache_dir)
+        self.pip_cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return {
+            "cache_cleared": True,
+            "bytes_freed": before,
+            "cache_bytes": self._directory_size(self.pip_cache_dir),
+            "installed_packages_preserved": True,
+            "path": f"/workspace/{_SANDBOX_STATE_DIR}/pip-cache",
+        }
+
+    def clear_package_environment(self) -> dict[str, int | str]:
+        """Reset workspace-installed Python packages; refuse while a command is running."""
+        with self._lock:
+            running = [
+                record for record in self._processes.values()
+                if record.process.poll() is None
+            ]
+            if running:
+                raise SandboxError(
+                    "Cannot reset sandbox packages while a sandbox process is running. Stop processes first."
+                )
+        before = self._directory_size(self.venv_dir) if self.venv_dir.exists() else 0
+        if self.venv_dir.exists():
+            shutil.rmtree(self.venv_dir)
+        self._ensure_virtual_environment()
+        self._repair_pip_launchers()
+        cache = self.clear_package_cache()
+        return {
+            "environment_reset": True,
+            "bytes_freed": before + int(cache.get("bytes_freed", 0)),
+            "installed_packages_removed": True,
+            "package_path": f"/workspace/{_SANDBOX_STATE_DIR}/venv",
+            "pip_cache_cleared": True,
+        }
 
     @staticmethod
     def _validate_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -156,6 +302,15 @@ class Sandbox:
                 "backend": "bubblewrap",
                 "workspace": str(self.workspace),
                 "network": "shared with host" if self.share_network else "disabled",
+                "package_environment": {
+                    "path": f"/workspace/{_SANDBOX_STATE_DIR}/venv",
+                    "persistent": True,
+                    "virtual_environment": True,
+                    "base_interpreter": "/usr/bin/python3 or /usr/bin/python",
+                    "installed_bytes": self._directory_size(self.venv_dir),
+                    "pip_cache_bytes": self._directory_size(self.pip_cache_dir),
+                    "pip_cache_limit_bytes": _PIP_CACHE_MAX_BYTES,
+                },
                 "active_processes": sum(
                     1 for record in self._processes.values()
                     if record.process.poll() is None
@@ -260,8 +415,17 @@ class Sandbox:
             "--bind", str(self.workspace), "/workspace",
             "--chdir", "/workspace" if guest_cwd == "." else f"/workspace/{guest_cwd}",
             "--clearenv",
-            "--setenv", "HOME", "/tmp",
-            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            # Keep each invocation isolated while reusing one workspace-scoped
+            # virtual environment. PATH makes both "python" and "pip" resolve
+            # to that venv without requiring an extra tool or shell activation.
+            "--setenv", "HOME", f"/workspace/{_SANDBOX_STATE_DIR}/home",
+            "--setenv", "TMPDIR", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
+            "--setenv", "TMP", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
+            "--setenv", "TEMP", f"/workspace/{_SANDBOX_STATE_DIR}/tmp",
+            "--setenv", "VIRTUAL_ENV", f"/workspace/{_SANDBOX_STATE_DIR}/venv",
+            "--setenv", "PIP_CACHE_DIR", f"/workspace/{_SANDBOX_STATE_DIR}/pip-cache",
+            "--setenv", "PIP_DISABLE_PIP_VERSION_CHECK", "1",
+            "--setenv", "PATH", f"/workspace/{_SANDBOX_STATE_DIR}/venv/bin:/usr/local/bin:/usr/bin:/bin",
             "--setenv", "LANG", "C.UTF-8",
         ]
         if self.share_network:
@@ -409,6 +573,15 @@ class Sandbox:
         returncode = record.process.returncode
         duration = max(0.0, time.monotonic() - info.started_at)
         self._release_process(info.process_id)
+        # Reclaim transient wheel/download/build artifacts after a command
+        # completes, while keeping the installed workspace venv untouched.
+        if self._directory_size(self.pip_cache_dir) > _PIP_CACHE_MAX_BYTES:
+            try:
+                self.clear_package_cache()
+            except OSError:
+                # A cleanup failure must not turn a successfully executed
+                # package install into a command failure. status() exposes size.
+                pass
         return SandboxResult(
             command=info.command,
             returncode=int(returncode if returncode is not None else -1),
