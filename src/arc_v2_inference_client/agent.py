@@ -2243,9 +2243,6 @@ class Agent:
                 # Emit the tool events added since the last trace emission.
                 for event in trace_events[-(2 * len(tool_results)):]:
                     yield event
-            await self._save_task_checkpoint_note()
-            if self.session_id:
-                await self.save()
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
 
 
@@ -3563,6 +3560,7 @@ class AsyncAgent:
                 await self._record_task_tool_result(
                     call.name, call.arguments_dict(), success, error
                 )
+                pending_delta.append(tool_message)
                 if trace:
                     event = AgentEvent("tool_call_completed", {
                         "iteration": iteration, "call_id": call.id,
@@ -3572,4 +3570,7 @@ class AsyncAgent:
                     })
                     trace_events.append(event)
                     yield event
+            await self._save_task_checkpoint_note()
+            if self.session_id:
+                await self.save()
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
