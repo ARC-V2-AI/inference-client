@@ -1216,8 +1216,8 @@ def test_adaptive_context_output_budget_reserves_room_for_large_tool_prompts():
     check = SimpleNamespace(
         prompt_tokens=11_135,
         context_window=16_384,
+        max_output_tokens=8_960,
         safety_margin_tokens=128,
-        reasoning_budget_tokens=768,
     )
     request = {"max_output_tokens": 2_048, "max_tool_call_tokens": 8_192}
     adjusted = _adapt_context_output_budget(check, request, request, has_tools=True)
