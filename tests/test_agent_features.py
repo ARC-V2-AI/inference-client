@@ -1130,3 +1130,21 @@ def test_agent_run_python_falls_back_to_native_tools_for_plain_text_response(tmp
     assert len(chat_requests) == 2
     assert all("tool-code/validate" not in str(item) for item in chat_requests)
     assert any(event.get("type") == "python_program_fallback_to_native" for event in agent.tool_events)
+
+
+
+def test_agent_cancellation_can_be_requested_and_reset(tmp_path):
+    with InferenceClient(config=_config(tmp_path), transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={
+            "id": "chat-1",
+            "choices": [{"message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {},
+        })
+    )) as client:
+        agent = client.agent(instructions="Be useful.", memory=False)
+        assert agent.cancelled is False
+        agent.cancel()
+        assert agent.cancelled is True
+        agent.reset_cancellation()
+        assert agent.cancelled is False

@@ -742,6 +742,8 @@ class Agent:
         if tool_error_mode not in {"message", "raise"}:
             raise ValueError("tool_error_mode must be 'message' or 'raise'")
         self.client = client
+        self._cancel_event = threading.Event()
+        self._cancelled = False
         self.instructions = instructions if instructions is not None else system_prompt
         self.max_iterations = max_iterations
         self.tool_choice = tool_choice
@@ -822,6 +824,26 @@ class Agent:
 
     def _emit_local_event(self, event_type: str, data: Mapping[str, Any] | None = None) -> None:
         _enqueue_event(self.event_callback, AgentEvent(event_type, dict(data or {})))
+
+    @property
+    def cancelled(self) -> bool:
+        """Whether the current or most recent turn was explicitly cancelled."""
+        return self._cancelled or self._cancel_event.is_set()
+
+    def cancel(self) -> None:
+        """Request cancellation of a streaming turn.
+
+        The streaming iterator observes this flag and closes its HTTP response
+        generator. That disconnect propagates to Runtime's serialized request
+        queue, which signals the active model worker to stop.
+        """
+        self._cancelled = True
+        self._cancel_event.set()
+
+    def reset_cancellation(self) -> None:
+        """Prepare the Agent for a new turn after a previous cancellation."""
+        self._cancelled = False
+        self._cancel_event.clear()
 
     def flush_events(self) -> None:
         """Wait for queued progress callbacks to finish."""
@@ -1728,6 +1750,8 @@ class Agent:
         self, prompt: str, *, trace: bool = False, **kwargs: Any
     ) -> Iterator[StreamEvent | AgentEvent]:
         started_at = time.perf_counter()
+        self._cancelled = False
+        self.last_result = None
         params = {key: value for key, value in self.defaults.items() if value is not None}
         params.update(kwargs)
         user_message = {"role": "user", "content": self._prepare_user_content(prompt)}
@@ -1768,8 +1792,23 @@ class Agent:
                                              _arc_client_id=self.client_id, _arc_session_id=self.session_id, **request)
             )
             for event in stream:
+                if self._cancel_event.is_set():
+                    close_stream = getattr(stream, "close", None)
+                    if callable(close_stream):
+                        close_stream()
+                    self._cancelled = True
+                    trace_events.append(AgentEvent("agent_cancelled", {
+                        "iteration": iteration, "request_id": request_id,
+                    }))
+                    return
                 received.append(event)
                 yield event
+            if self._cancel_event.is_set():
+                self._cancelled = True
+                trace_events.append(AgentEvent("agent_cancelled", {
+                    "iteration": iteration, "request_id": request_id,
+                }))
+                return
             response = _response_from_stream(received)
             if _is_incomplete_tool_call(response):
                 if incomplete_retries >= _INCOMPLETE_TOOL_CALL_RETRIES:
