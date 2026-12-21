@@ -3240,9 +3240,6 @@ class AsyncAgent:
                     call.name, call.arguments_dict(), success, error
                 )
                 pending_delta.append(tool_message)
-            await self._save_task_checkpoint_note()
-            if self.session_id:
-                await self.save()
                 if trace:
                     trace_events.append(AgentEvent("tool_call_completed", {
                         "iteration": iteration,
@@ -3253,6 +3250,9 @@ class AsyncAgent:
                         "success": success,
                         "error": error,
                     }))
+            await self._save_task_checkpoint_note()
+            if self.session_id:
+                await self.save()
         raise AgentLoopError(f"Agent exceeded max_iterations={self.max_iterations}")
 
     async def run_python(
