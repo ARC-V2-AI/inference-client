@@ -1797,6 +1797,22 @@ class Agent:
                     "message": "No complete old turns or tool cycles are available to compact.",
                 })
             return False
+        if result.get("compacted"):
+            refreshed_prompt = int(result.get("prompt_tokens") or 0)
+            refreshed_window = int(result.get("context_window") or context_window)
+            self._emit_local_event("context_usage_updated", {
+                "stage": "context", "status": "updated",
+                "prompt_tokens": refreshed_prompt,
+                "context_window": refreshed_window,
+                "remaining_tokens": max(0, refreshed_window - refreshed_prompt - output_budget - safety_margin),
+                "max_output_tokens": output_budget,
+                "safety_margin_tokens": safety_margin,
+                "utilization": round(
+                    refreshed_prompt / max(1, refreshed_window - output_budget - safety_margin), 4
+                ),
+                "fits": result.get("fits"),
+                "compaction_approaching": False,
+            })
         if self.runtime_context is None:
             return False
         old_context = self.runtime_context
@@ -3174,6 +3190,22 @@ class AsyncAgent:
                     "message": "No complete old turns or tool cycles are available to compact.",
                 })
             return False
+        if result.get("compacted"):
+            refreshed_prompt = int(result.get("prompt_tokens") or 0)
+            refreshed_window = int(result.get("context_window") or context_window)
+            self._emit_local_event("context_usage_updated", {
+                "stage": "context", "status": "updated",
+                "prompt_tokens": refreshed_prompt,
+                "context_window": refreshed_window,
+                "remaining_tokens": max(0, refreshed_window - refreshed_prompt - output_budget - safety_margin),
+                "max_output_tokens": output_budget,
+                "safety_margin_tokens": safety_margin,
+                "utilization": round(
+                    refreshed_prompt / max(1, refreshed_window - output_budget - safety_margin), 4
+                ),
+                "fits": result.get("fits"),
+                "compaction_approaching": False,
+            })
         if self.runtime_context is None:
             return False
         old_context = self.runtime_context
