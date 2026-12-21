@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 import arc_v2_inference_client.sandbox as sandbox_module
@@ -105,13 +107,15 @@ def test_sandbox_pip_installs_into_persistent_workspace_venv(tmp_path, monkeypat
 def test_sandbox_package_environment_is_reused_by_new_sandbox_instance(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
     first = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
-    package_marker = first.venv_dir / "lib" / "python3.11" / "site-packages" / "example.pth"
+    site_packages = next((first.venv_dir / "lib").glob("python*/site-packages"))
+    package_marker = site_packages / "example.pth"
     package_marker.parent.mkdir(parents=True, exist_ok=True)
     package_marker.write_text("persistent", encoding="utf-8")
     first.close()
 
     second = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
-    assert (second.venv_dir / "lib" / "python3.11" / "site-packages" / "example.pth").read_text(encoding="utf-8") == "persistent"
+    second_site_packages = next((second.venv_dir / "lib").glob("python*/site-packages"))
+    assert (second_site_packages / "example.pth").read_text(encoding="utf-8") == "persistent"
     assert second.status()["package_environment"]["persistent"] is True
     second.close()
 
@@ -119,7 +123,8 @@ def test_sandbox_package_environment_is_reused_by_new_sandbox_instance(tmp_path,
 def test_sandbox_cache_cleanup_preserves_installed_packages(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
     sandbox = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
-    package_marker = sandbox.venv_dir / "lib" / "python3.11" / "site-packages" / "example.pth"
+    site_packages = next((sandbox.venv_dir / "lib").glob("python*/site-packages"))
+    package_marker = site_packages / "example.pth"
     package_marker.parent.mkdir(parents=True, exist_ok=True)
     package_marker.write_text("installed package", encoding="utf-8")
     cache_marker = sandbox.pip_cache_dir / "cache-entry"
@@ -141,3 +146,40 @@ def test_sandbox_rejects_symlinked_package_state_outside_workspace(tmp_path, mon
     (tmp_path / ".arc-sandbox").symlink_to(outside, target_is_directory=True)
     with pytest.raises(SandboxConfigurationError):
         Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
+
+
+
+def test_sandbox_reset_clears_installed_packages_and_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
+    if not Path("/usr/bin/python3").is_file() and not Path("/usr/bin/python").is_file():
+        pytest.skip("system Python interpreter is unavailable in this test environment")
+    sandbox = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
+    site_packages = next((sandbox.venv_dir / "lib").glob("python*/site-packages"))
+    marker = site_packages / "user-package.pth"
+    marker.write_text("installed", encoding="utf-8")
+    (sandbox.pip_cache_dir / "cache-entry").write_text("cached", encoding="utf-8")
+
+    result = sandbox.clear_package_environment()
+
+    assert result["environment_reset"] is True
+    assert result["installed_packages_removed"] is True
+    assert result["pip_cache_cleared"] is True
+    new_site_packages = next((sandbox.venv_dir / "lib").glob("python*/site-packages"))
+    assert not (new_site_packages / "user-package.pth").exists()
+    assert sandbox._directory_size(sandbox.pip_cache_dir) == 0
+    assert (sandbox.venv_dir / "bin" / "pip").is_file()
+    sandbox.close()
+
+
+def test_sandbox_refuses_package_reset_while_process_is_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: "/usr/bin/prlimit")
+    if not Path("/usr/bin/python3").is_file() and not Path("/usr/bin/python").is_file():
+        pytest.skip("system Python interpreter is unavailable in this test environment")
+    sandbox = Sandbox(tmp_path, bwrap_path="/usr/bin/bwrap")
+    info = sandbox.start_process(["python3", "-c", "import time; time.sleep(2)"])
+    try:
+        with pytest.raises(sandbox_module.SandboxError, match="process is running"):
+            sandbox.clear_package_environment()
+    finally:
+        sandbox.stop_process(info.process_id)
+        sandbox.close()
