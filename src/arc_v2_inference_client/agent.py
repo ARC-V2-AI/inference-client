@@ -1027,8 +1027,25 @@ def _record_task_tool_result_state(
         family = _task_operation_family(name, arguments)
         tracker = active.setdefault("failure_tracker", {})
         tracker.pop(family, None)
-        active["focus_guard"] = {"status": "clear", "last_recovered_family": family}
-        active["next_action"] = "Review the verified tool result and continue the original task."
+        remaining = [
+            item for item in tracker.values()
+            if isinstance(item, Mapping) and int(item.get("count", 0) or 0) >= 2
+        ]
+        if remaining:
+            latest = max(remaining, key=lambda item: float(item.get("last_failed_at", 0) or 0))
+            active["focus_guard"] = {
+                "status": "blocked",
+                "family": latest.get("family"),
+                "reason": latest.get("reason"),
+                "failure_count": latest.get("count"),
+            }
+            active["next_action"] = (
+                f"Do not retry blocked operation family {latest.get('family')}. "
+                "Ask the user or choose a genuinely different path."
+            )
+        else:
+            active["focus_guard"] = {"status": "clear", "last_recovered_family": family}
+            active["next_action"] = "Review the verified tool result and continue the original task."
         return None
     reason = str(error or "Tool reported failure")[:500]
     family = _task_operation_family(name, arguments)
@@ -1666,6 +1683,10 @@ class Agent:
             "task_id": active.get("task_id"), "phase": active.get("phase"),
             "checkpoint_version": active.get("schema_version", 2),
         })
+
+    def begin_task(self, prompt: str) -> None:
+        """Create or resume the durable task ledger before external preflight work."""
+        self._begin_task_checkpoint(prompt)
 
     def set_task_phase(
         self, phase: str, *, next_action: str | None = None, reason: str | None = None
@@ -3214,6 +3235,10 @@ class AsyncAgent:
             "task_id": active.get("task_id"), "phase": active.get("phase"),
             "checkpoint_version": active.get("schema_version", 2),
         })
+
+    def begin_task(self, prompt: str) -> None:
+        """Create or resume the durable task ledger before external preflight work."""
+        self._begin_task_checkpoint(prompt)
 
     def set_task_phase(
         self, phase: str, *, next_action: str | None = None, reason: str | None = None
