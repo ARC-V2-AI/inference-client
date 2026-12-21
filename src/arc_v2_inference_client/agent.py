@@ -3249,11 +3249,20 @@ class AsyncAgent:
         if not isinstance(active, Mapping):
             return
         note_text = json.dumps({
+            "schema_version": active.get("schema_version", 2),
+            "task_id": active.get("task_id"),
             "goal": active.get("goal"),
+            "phase": active.get("phase", "understand"),
             "completed_steps": active.get("completed_steps", [])[-12:],
             "artifacts": active.get("artifacts", [])[-16:],
-            "open_tasks": active.get("open_tasks", []),
+            "constraints": active.get("constraints", [])[-8:],
+            "decisions": active.get("decisions", [])[-8:],
+            "acceptance_criteria": active.get("acceptance_criteria", [])[-12:],
+            "open_tasks": active.get("open_tasks", [])[-8:],
+            "failed_attempts": active.get("failed_attempts", [])[-8:],
+            "focus_guard": active.get("focus_guard", {"status": "clear"}),
             "next_action": active.get("next_action"),
+            "updated_at": active.get("updated_at"),
         }, ensure_ascii=False, separators=(",", ":"))
         existing = self.notes.search("", tags=["arc-active-task"], limit=1)
         if existing:
