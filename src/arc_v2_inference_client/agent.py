@@ -1136,7 +1136,28 @@ class Agent:
         return record
 
     def open_session(self, session_id: str) -> None:
-        self.restore_state(self.session_store.open(session_id))
+        state = self.session_store.open(session_id)
+        saved_context = state.get("runtime_context") if isinstance(state, Mapping) else None
+        if isinstance(saved_context, Mapping):
+            context_id = saved_context.get("context_id")
+            owner_id = saved_context.get("client_id")
+            if context_id and owner_id:
+                try:
+                    stale = self.client.contexts.attach(
+                        str(context_id), client_id=str(owner_id),
+                        session_id=saved_context.get("session_id") or session_id,
+                    )
+                    stale.release()
+                    self._emit_local_event("runtime_context_released", {
+                        "stage": "context_lifecycle", "status": "completed",
+                        "context_id": str(context_id), "reason": "session_reopened",
+                    })
+                except Exception as exc:
+                    self.context_warning = (
+                        "Previous Runtime context could not be released while reopening "
+                        f"the session: {type(exc).__name__}: {exc}"
+                    )
+        self.restore_state(state)
         self.session_id = session_id
         self._ensure_memory_context()
         self._emit_local_event("session_opened", {
@@ -2497,7 +2518,28 @@ class AsyncAgent:
         return record
 
     async def open_session(self, session_id: str) -> None:
-        self.restore_state(await self.session_store.open(session_id))
+        state = await self.session_store.open(session_id)
+        saved_context = state.get("runtime_context") if isinstance(state, Mapping) else None
+        if isinstance(saved_context, Mapping):
+            context_id = saved_context.get("context_id")
+            owner_id = saved_context.get("client_id")
+            if context_id and owner_id:
+                try:
+                    stale = self.client.contexts.attach(
+                        str(context_id), client_id=str(owner_id),
+                        session_id=saved_context.get("session_id") or session_id,
+                    )
+                    await stale.release()
+                    self._emit_local_event("runtime_context_released", {
+                        "stage": "context_lifecycle", "status": "completed",
+                        "context_id": str(context_id), "reason": "session_reopened",
+                    })
+                except Exception as exc:
+                    self.context_warning = (
+                        "Previous Runtime context could not be released while reopening "
+                        f"the session: {type(exc).__name__}: {exc}"
+                    )
+        self.restore_state(state)
         self.session_id = session_id
         await self._ensure_memory_context()
         self._emit_local_event("session_opened", {
