@@ -1540,7 +1540,7 @@ def test_agent_loop_guard_allows_four_failed_pip_install_attempts_before_stoppin
     failures = [
         {"ok": False, "stderr": "Temporary failure in name resolution while contacting pypi.org"},
         {"ok": False, "stderr": "Could not resolve host: files.pythonhosted.org"},
-        {"ok": False, "stderr": "Network is unreachable while contacting the package mirror"},
+        {"ok": False, "stderr": "Temporary failure in name resolution while contacting the package mirror"},
         {"ok": False, "stderr": "Failed to resolve package index hostname"},
     ]
     commands = [
