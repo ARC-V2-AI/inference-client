@@ -1533,33 +1533,32 @@ def test_compaction_falls_back_when_summarizer_request_is_rejected(tmp_path):
 
 
 
-def test_agent_loop_guard_stops_repeated_failed_pip_installs_with_mirror_variants():
+def test_agent_loop_guard_allows_four_failed_pip_install_attempts_before_stopping():
     from arc_v2_inference_client.agent import _ToolLoopGuard
 
     guard = _ToolLoopGuard()
-    first = {
-        "ok": True,
-        "exit_code": 0,
-        "stdout": "Temporary failure in name resolution while contacting pypi.org",
-        "stderr": "",
-    }
-    second = {
-        "ok": True,
-        "exit_code": 0,
-        "stdout": "Could not resolve host: files.pythonhosted.org",
-        "stderr": "",
-    }
-    first_command = "pip3 install reportlab --break-system-packages"
-    retry_command = (
-        "pip3 install reportlab --index-url https://files.pythonhosted.org/simple/ "
-        "--trusted-host files.pythonhosted.org"
-    )
+    failures = [
+        {"ok": False, "stderr": "Temporary failure in name resolution while contacting pypi.org"},
+        {"ok": False, "stderr": "Could not resolve host: files.pythonhosted.org"},
+        {"ok": False, "stderr": "Temporary failure in name resolution while contacting the package mirror"},
+        {"ok": False, "stderr": "Failed to resolve package index hostname"},
+    ]
+    commands = [
+        "pip3 install reportlab --break-system-packages",
+        "pip3 install reportlab --index-url https://files.pythonhosted.org/simple/",
+        "python -m pip install reportlab",
+        "uv pip install reportlab",
+    ]
 
-    assert guard.observe("run_command", {"command": first_command}, json.dumps(first)) is None
-    detected = guard.observe("run_command", {"command": retry_command}, json.dumps(second))
+    for command, failure in zip(commands[:-1], failures[:-1]):
+        assert guard.observe("run_command", {"command": command}, json.dumps(failure)) is None
+
+    detected = guard.observe(
+        "run_command", {"command": commands[-1]}, json.dumps(failures[-1])
+    )
     assert detected is not None
     assert detected["cause"] == "dns-resolution"
-    assert detected["repeated_failures"] == 2
+    assert detected["repeated_failures"] == 4
 
 
 def test_agent_loop_guard_resets_after_a_successful_tool_call():
@@ -1696,35 +1695,25 @@ def test_agent_refreshes_available_tools_after_harness_activation(tmp_path):
     assert "browser_inspect" in observed_surfaces[2]
 
 
-def test_agent_loop_guard_stops_distinct_browser_preview_retries():
+def test_agent_loop_guard_allows_four_distinct_browser_preview_recovery_attempts():
     from arc_v2_inference_client.agent import _ToolLoopGuard
 
     guard = _ToolLoopGuard()
-    missing_browser = {
-        "ok": False,
-        "missing_dependency": "playwright",
-        "message": "Playwright is not available for browser_screenshot.",
-    }
-    blocked_install = {
-        "ok": True,
-        "exit_code": 1,
-        "stdout": "",
-        "stderr": "Network is disabled in the sandbox; could not install playwright.",
-    }
+    failed = {"ok": False, "message": "Chromium is not available in the sandbox."}
+    attempts = [
+        ("browser_screenshot", {"url": "http://localhost:3000"}),
+        ("browser_inspect", {"url": "http://localhost:3000"}),
+        ("run_command", {"command": "python3 -m http.server 8000"}),
+        ("start_process", {"command": "npm run dev"}),
+    ]
 
-    assert guard.observe(
-        "browser_screenshot",
-        {"url": "http://localhost:3000"},
-        json.dumps(missing_browser),
-    ) is None
-    detected = guard.observe(
-        "run_command",
-        {"command": "pip install playwright && playwright install chromium"},
-        json.dumps(blocked_install),
-    )
+    for name, arguments in attempts[:-1]:
+        assert guard.observe(name, arguments, json.dumps(failed)) is None
+
+    detected = guard.observe(attempts[-1][0], attempts[-1][1], json.dumps(failed))
     assert detected is not None
     assert detected["cause"] == "browser-preview-failed"
-    assert detected["repeated_failures"] == 2
+    assert detected["repeated_failures"] == 4
 
 
 def test_agent_loop_guard_resets_browser_family_after_success():
@@ -1754,20 +1743,20 @@ def test_task_ledger_persists_phases_and_failed_attempts():
     _set_active_task_phase(state, "implement", next_action="Create the landing page")
     assert task["phase"] == "implement"
     assert task["next_action"] == "Create the landing page"
-    first = _record_task_tool_result_state(
-        state, "browser_inspect", {"url": "http://127.0.0.1:8000"},
-        {"ok": False, "message": "Host Chromium is unavailable"},
-        False, "Host Chromium is unavailable",
-    )
-    second = _record_task_tool_result_state(
-        state, "browser_inspect", {"url": "http://127.0.0.1:8000"},
-        {"ok": False, "message": "Host Chromium is unavailable"},
-        False, "Host Chromium is unavailable",
-    )
-    assert first is None
-    assert second is not None and second["status"] == "blocked"
-    assert len(task["failed_attempts"]) == 2
 
+    def record_failure():
+        return _record_task_tool_result_state(
+            state, "browser_inspect", {"url": "http://127.0.0.1:8000"},
+            {"ok": False, "message": "Host Chromium is unavailable"},
+            False, "Host Chromium is unavailable",
+        )
+
+    assert record_failure() is None
+    assert record_failure() is None
+    assert record_failure() is None
+    blocked = record_failure()
+    assert blocked is not None and blocked["status"] == "blocked"
+    assert len(task["failed_attempts"]) == 4
 
 
 def test_task_ledger_accepts_every_arc_code_task_phase():
@@ -1807,7 +1796,7 @@ def test_unknown_task_phase_is_still_rejected():
         client.close()
 
 
-def test_task_focus_guard_blocks_retry_across_agent_turns():
+def test_task_focus_guard_allows_three_retries_then_blocks_the_fourth():
     from arc_v2_inference_client.agent import (
         _ensure_active_task, _record_task_tool_result_state, _task_retry_blocker,
     )
@@ -1815,12 +1804,20 @@ def test_task_focus_guard_blocks_retry_across_agent_turns():
     state = {}
     _ensure_active_task(state, "Inspect a website")
     args = {"url": "http://127.0.0.1:8000", "viewport": "desktop"}
-    for _ in range(2):
+
+    for attempt in range(3):
         _record_task_tool_result_state(
             state, "browser_inspect", args,
-            {"ok": False, "message": "Chromium missing"},
-            False, "Chromium missing",
+            {"ok": False, "message": f"Preview attempt {attempt + 1} failed"},
+            False, f"Preview attempt {attempt + 1} failed",
         )
+        assert _task_retry_blocker(state, "browser_inspect", args) is None
+
+    _record_task_tool_result_state(
+        state, "browser_inspect", args,
+        {"ok": False, "message": "Preview attempt 4 failed"},
+        False, "Preview attempt 4 failed",
+    )
     blocked = _task_retry_blocker(state, "browser_inspect", args)
     assert blocked is not None and blocked["blocked"] is True
     assert "Do not repeat" in blocked["next_step"]
@@ -1834,12 +1831,14 @@ def test_successful_prerequisite_clears_task_focus_block():
     state = {}
     _ensure_active_task(state, "Inspect a website")
     args = {"url": "http://127.0.0.1:8000"}
-    for _ in range(2):
+    for _ in range(4):
         _record_task_tool_result_state(
             state, "browser_inspect", args,
             {"ok": False, "message": "Chromium missing"},
             False, "Chromium missing",
         )
+    assert _task_retry_blocker(state, "browser_inspect", args) is not None
+
     _record_task_tool_result_state(
         state, "run_command", {"command": "python -m pip install playwright"},
         {"ok": True, "stdout": "installed"}, True, None,
@@ -1874,13 +1873,13 @@ def test_success_does_not_clear_a_different_blocked_task_family():
     _ensure_active_task(state, "Build and verify a local website")
     browser_args = {"url": "http://127.0.0.1:8000"}
     git_args = {"path": "."}
-    for _ in range(2):
+    for _ in range(4):
         _record_task_tool_result_state(
             state, "browser_inspect", browser_args,
             {"ok": False, "message": "Chromium missing"},
             False, "Chromium missing",
         )
-    for _ in range(2):
+    for _ in range(4):
         _record_task_tool_result_state(
             state, "git_status", git_args,
             {"ok": False, "message": "Repository unavailable"},
@@ -1907,3 +1906,34 @@ def test_begin_task_is_public_for_harness_preflight():
     assert active["goal"] == "Create a website"
     assert active["phase"] == "understand"
     client.close()
+
+def test_public_tool_completion_event_contains_bounded_result_preview():
+    from arc_v2_inference_client.agent import _public_event
+    from arc_v2_inference_client.types import AgentEvent
+
+    result = json.dumps({"ok": True, "files": ["index.html"], "count": 1})
+    event = _public_event(AgentEvent("tool_call_completed", {
+        "call_id": "call-1",
+        "name": "list_files",
+        "result": result,
+        "success": True,
+        "error": None,
+    }))
+
+    assert event.data["result_preview"] == result
+    assert event.data["result_truncated"] is False
+    assert "result" not in event.data
+
+
+def test_public_tool_completion_preview_is_bounded():
+    from arc_v2_inference_client.agent import _public_event
+    from arc_v2_inference_client.types import AgentEvent
+
+    event = _public_event(AgentEvent("tool_call_completed", {
+        "call_id": "call-1",
+        "result": "x" * 20_000,
+    }))
+
+    assert len(event.data["result_preview"]) == 12_000
+    assert event.data["result_truncated"] is True
+
