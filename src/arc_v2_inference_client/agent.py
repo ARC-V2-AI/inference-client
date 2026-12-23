@@ -157,8 +157,12 @@ def _public_event(event: AgentEvent) -> AgentEvent:
     if event.type == "tool_call_started":
         data.pop("arguments", None)
     if event.type == "tool_call_completed":
-        data.pop("result", None)
+        result = data.pop("result", None)
         data["has_error"] = bool(data.pop("error", None))
+        if result is not None:
+            preview = str(result)
+            data["result_preview"] = preview[:12_000]
+            data["result_truncated"] = len(preview) > 12_000
     return AgentEvent(event.type, data, timestamp=event.timestamp)
 
 
@@ -415,9 +419,9 @@ def _tool_loop_failure_cause(name: str, arguments: Mapping[str, Any], result: An
 
 
 class _ToolLoopGuard:
-    """Stop repeated failed operations before an autonomous task spins indefinitely."""
+    """Stop repeated failed operations without blocking a few recovery attempts."""
 
-    def __init__(self, repeat_limit: int = 2) -> None:
+    def __init__(self, repeat_limit: int = 4) -> None:
         self.repeat_limit = max(2, int(repeat_limit))
         self._last_key: tuple[str, str] | None = None
         self._repeats = 0
@@ -968,6 +972,9 @@ def _set_active_task_phase(
             "next_action": active.get("next_action")}
 
 
+_TASK_FAILURE_BLOCK_LIMIT = 4
+
+
 def _task_operation_family(name: str, arguments: Mapping[str, Any]) -> str:
     try:
         return _tool_loop_family(name, arguments)
@@ -986,7 +993,10 @@ def _task_retry_blocker(
     if not isinstance(tracker, Mapping):
         return None
     latest = tracker.get(family)
-    if not isinstance(latest, Mapping) or int(latest.get("count", 0) or 0) < 2:
+    if (
+        not isinstance(latest, Mapping)
+        or int(latest.get("count", 0) or 0) < _TASK_FAILURE_BLOCK_LIMIT
+    ):
         return None
     reason = str(latest.get("reason") or "The same operation family failed repeatedly.")
     causes = list(latest.get("causes") or [])
@@ -1032,7 +1042,8 @@ def _record_task_tool_result_state(
         tracker.pop(family, None)
         remaining = [
             item for item in tracker.values()
-            if isinstance(item, Mapping) and int(item.get("count", 0) or 0) >= 2
+            if isinstance(item, Mapping)
+            and int(item.get("count", 0) or 0) >= _TASK_FAILURE_BLOCK_LIMIT
         ]
         if remaining:
             latest = max(remaining, key=lambda item: float(item.get("last_failed_at", 0) or 0))
@@ -1068,7 +1079,7 @@ def _record_task_tool_result_state(
                      "cause": cause, "reason": reason, "artifacts": paths,
                      "attempt": count, "timestamp": time.time()})
     active["failed_attempts"] = failures[-16:]
-    if count >= 2:
+    if count >= _TASK_FAILURE_BLOCK_LIMIT:
         focus = {"status": "blocked", "family": family[:180], "cause": cause,
                  "failure_count": count, "reason": reason,
                  "action": "Choose a different approach or change the underlying prerequisite."}
