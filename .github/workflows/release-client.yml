@@ -70,6 +70,6 @@ jobs:
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" \
               --title "ARC Inference Client ${TAG}" \
-              --notes "ARC Inference Client ${VERSION}. Adds capability-family no-progress detection so repeated failed browser setup attempts stop before burning the model's iteration budget."
+              --notes "ARC Inference Client ${VERSION}. Aligns the durable task ledger with ARC Code's complete task-phase contract, including discover, setup, preview and waiting."
           fi
           gh release upload "${TAG}" dist/* --clobber
