@@ -903,7 +903,10 @@ def _active_tool_compaction_plan(
 
 
 
-_TASK_PHASES = {"understand", "plan", "implement", "test", "verify", "finish", "blocked"}
+_TASK_PHASES = {
+    "understand", "discover", "plan", "setup", "implement", "test",
+    "preview", "verify", "waiting", "finish", "blocked",
+}
 
 
 def _ensure_active_task(task_state: dict[str, Any], prompt: str) -> dict[str, Any]:

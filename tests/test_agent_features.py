@@ -1769,6 +1769,44 @@ def test_task_ledger_persists_phases_and_failed_attempts():
     assert len(task["failed_attempts"]) == 2
 
 
+
+def test_task_ledger_accepts_every_arc_code_task_phase():
+    from arc_v2_inference_client import InferenceClient
+
+    phases = (
+        "understand", "discover", "plan", "setup", "implement", "test",
+        "preview", "verify", "waiting", "finish", "blocked",
+    )
+    client = InferenceClient("http://127.0.0.1:7842")
+    try:
+        agent = client.agent(instructions="test", tools=[], memory=False, enable_notes=False)
+        agent.begin_task("Create and verify a local project")
+        for phase in phases:
+            agent.set_task_phase(phase, next_action=f"Continue through {phase}")
+            active = agent.task_state["active_task"]
+            assert active["phase"] == phase
+            assert active["next_action"] == f"Continue through {phase}"
+    finally:
+        client.close()
+
+
+def test_unknown_task_phase_is_still_rejected():
+    from arc_v2_inference_client import InferenceClient
+
+    client = InferenceClient("http://127.0.0.1:7842")
+    try:
+        agent = client.agent(instructions="test", tools=[], memory=False, enable_notes=False)
+        agent.begin_task("Test phase validation")
+        try:
+            agent.set_task_phase("not-a-real-phase")
+        except ValueError as exc:
+            assert "Unknown task phase" in str(exc)
+        else:
+            raise AssertionError("Unknown task phases must remain rejected")
+    finally:
+        client.close()
+
+
 def test_task_focus_guard_blocks_retry_across_agent_turns():
     from arc_v2_inference_client.agent import (
         _ensure_active_task, _record_task_tool_result_state, _task_retry_blocker,
