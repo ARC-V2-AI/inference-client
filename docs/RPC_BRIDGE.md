@@ -106,7 +106,10 @@ Events are sent as `rpc.event` notifications. `params` contains `request_id`,
 | `agent.cancel` | Cancel the active asyncio task for that Agent. |
 | `agent.save` | Save the Agent transcript through the existing session store. |
 | `agent.open_session` | Restore a saved session. |
+| `agent.info` / `agent.messages.list` | Inspect Agent status and a copy of its current transcript. |
 | `agent.state.get` / `agent.state.restore` | Export/restore the SDK's versioned Agent state. |
+| `agent.compact` | Request the SDK's context-compaction procedure. |
+| `agent.attachment.add_reference` | Attach a durable asset/archive reference to the Agent session. |
 | `agent.tools.list` / `agent.tools.set` | Inspect and change the visible tool surface. |
 | `agent.notes.add/update/get/search/clear` | Manage task-scoped Agent Notes. |
 | `agent.context.create/status/suspend/resume/release` | Manage the Agent's optional retained Runtime context. |
