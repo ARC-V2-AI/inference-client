@@ -117,6 +117,7 @@ class AgentCapabilityRegistry:
         self._sandbox: Any = None
         self._sandbox_lock = asyncio.Lock()
         self._custom_tools = set(host_tool_names)
+        self._legacy_override: set[str] | None = None
         collisions = self._custom_tools.intersection(ALL_NATIVE_TOOL_NAMES)
         if collisions:
             raise ValueError("Host tools use reserved SDK tool names: " + ", ".join(sorted(collisions)))
@@ -251,10 +252,13 @@ class AgentCapabilityRegistry:
         self.agent.add_tools(tools)
 
     def _apply(self) -> list[str]:
-        names = set(self._custom_tools)
-        for capability, enabled in self.enabled.items():
-            if enabled:
-                names.update(CAPABILITY_TOOLS[capability])
+        if self._legacy_override is not None:
+            names = set(self._legacy_override)
+        else:
+            names = set(self._custom_tools)
+            for capability, enabled in self.enabled.items():
+                if enabled:
+                    names.update(CAPABILITY_TOOLS[capability])
         self.agent.memory_enabled = bool(self.enabled["memory"])
         self.agent.set_available_tools(names)
         return list(self.agent.available_tool_names)
@@ -280,6 +284,7 @@ class AgentCapabilityRegistry:
         }
 
     def enable(self, names: Sequence[str]) -> dict[str, Any]:
+        self._legacy_override = None
         for name in names:
             self._validate_capability(name)
             if name in WORKSPACE_CAPABILITIES and self.workspace is None:
@@ -292,6 +297,7 @@ class AgentCapabilityRegistry:
         return self.list()
 
     def disable(self, names: Sequence[str]) -> dict[str, Any]:
+        self._legacy_override = None
         for name in names:
             self._validate_capability(name)
         for name in names:
@@ -302,6 +308,7 @@ class AgentCapabilityRegistry:
         return self.list()
 
     def set(self, names: Sequence[str]) -> dict[str, Any]:
+        self._legacy_override = None
         selected = set(names)
         unknown = selected.difference(CAPABILITY_NAMES)
         if unknown:
@@ -316,12 +323,13 @@ class AgentCapabilityRegistry:
         return self.list()
 
     def set_available_tools(self, names: Sequence[str]) -> dict[str, Any]:
-        """Preserve the legacy low-level tool-surface API and capability groups."""
+        """Preserve the legacy exact tool-surface override, including partial groups."""
         selected = set(names)
         unknown = selected.difference(self.agent.tools)
         if unknown:
             raise ValueError("Unknown tools: " + ", ".join(sorted(unknown)))
         self._custom_tools = selected.difference(ALL_NATIVE_TOOL_NAMES)
+        self._legacy_override = selected
         for name, tool_names in CAPABILITY_TOOLS.items():
             self.enabled[name] = set(tool_names).issubset(selected)
         if self.enabled["python_packages"]:
