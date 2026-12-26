@@ -2003,8 +2003,8 @@ def test_stream_executes_tool_calls_without_unbound_loop_detection(tmp_path):
                 },
             ]
 
-        body = "".join("data: " + json.dumps(item) + "\\n\\n" for item in chunks)
-        body += "data: [DONE]\\n\\n"
+        body = "".join("data: " + json.dumps(item) + "\n\n" for item in chunks)
+        body += "data: [DONE]\n\n"
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
