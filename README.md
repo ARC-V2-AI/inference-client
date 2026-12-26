@@ -349,7 +349,13 @@ Keep the Runtime bound to localhost or behind an authenticated gateway. Runtime 
 ## Optional TypeScript RPC bridge
 
 The SDK includes an optional JSON-RPC worker for local Bun/TypeScript applications.
-Install the `rpc` extra and run `uv run arc-inference-rpc` from the Python project.
+Install the RPC extra and start the worker from your uv project:
+
+```bash
+uv add "arc-v2-inference-client[rpc]"
+uv run arc-inference-rpc
+```
+
 The worker exposes the existing `AsyncAgent`, Notes, ARC Memory integration,
 tool registry, sessions and Runtime inspection over JSON Lines on stdin/stdout.
 It does not start an HTTP server or add a runtime dependency.
