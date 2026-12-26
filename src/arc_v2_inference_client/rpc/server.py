@@ -122,6 +122,11 @@ class RpcServer:
                     task.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
+            for entry in self._agents.values():
+                try:
+                    await entry.agent.areset()
+                except Exception:
+                    pass
             if self._event_writer_task is not None:
                 try:
                     await asyncio.wait_for(self._event_queue.join(), timeout=2.0)
