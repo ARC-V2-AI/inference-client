@@ -200,3 +200,132 @@ The RPC protocol is versioned independently from the Python package. Both sides
 must support the same protocol major version. The handshake reports the exact
 SDK version and protocol version so the TypeScript package can fail fast when
 versions are incompatible.
+
+## Native Agent capabilities
+
+The bridge registers SDK-owned tools in the Python Agent. They are available
+without defining TypeScript host callbacks. The tools are registered once when
+an Agent is created; capabilities only control which groups are advertised to
+the model. They can be enabled, disabled and re-enabled on the same Agent.
+
+### Creation options
+
+Pass workspace and capability configuration as top-level RPC fields. The
+workspace is an existing local directory on the Python worker host:
+
+```ts
+const agent = await arc.agent.create({
+  instructions: "You are ARC Code.",
+  workspace: {
+    root: "/home/user/project",
+    share_network: false,
+  },
+  capabilities: {
+    notes: true,
+    memory: true,
+    files: true,
+    sandbox: true,
+    python_packages: false,
+  },
+});
+```
+
+All capability groups except Notes and Memory require `workspace.root`.
+Workspace capabilities are disabled by default. The default capability state
+preserves the prior Agent defaults: Notes enabled, Memory disabled.
+
+### Capability groups and built-in tools
+
+| Capability | Built-in Agent tools | Purpose |
+|---|---|---|
+| `notes` | `notes` | Task-scoped Agent scratchpad. |
+| `memory` | `memory` | Search, remember, update and forget ARC Memory entries. |
+| `files` | `read_file`, `write_file`, `list_files` | Read/process, create/replace UTF-8 files and list files within the workspace. |
+| `sandbox` | `run_command`, `start_process`, `process_status`, `process_output`, `stop_process`, `sandbox_status` | Run and manage commands in the SDK's fail-closed Linux bubblewrap sandbox. |
+| `python_packages` | `install_package`, `list_packages`, `uninstall_package`, `clear_package_cache`, `reset_package_environment` | Manage packages in the sandbox's persistent workspace virtual environment. |
+
+Package management depends on the sandbox. Enabling `python_packages` also
+enables `sandbox`; disabling `sandbox` disables `python_packages`.
+
+The existing `agent.run_python` method remains a separate validated Python
+tool-program workflow. It does not execute arbitrary Python source.
+
+### Change capabilities while an Agent is running
+
+Capability changes do not recreate or reset the Agent. They update the
+Python Agent's available tool surface immediately; the new surface is used
+when the Agent constructs the next model request:
+
+```ts
+await agent.capabilities.enable(["files", "sandbox"]);
+await agent.capabilities.disable("sandbox");
+await agent.capabilities.enable("sandbox");
+
+// Replace the complete capability selection:
+await agent.capabilities.set(["notes", "memory", "files"]);
+
+const state = await agent.capabilities.list();
+console.log(state.capabilities, state.available_tools);
+```
+
+A toggle can be issued while a streamed turn is in progress. It takes effect
+at the next tool-selection/model-request boundary. A tool call or sandbox
+process that has already started is not rolled back; stop a running process
+explicitly with `agent.sandbox.stopProcess(processId)`.
+
+The legacy `agent.tools.set` operation remains supported. It preserves
+TypeScript host tools and maps native tool names to their capability groups.
+
+### Direct typed resource access
+
+The same capabilities are available directly to the TypeScript application,
+not only to the model as Agent tools:
+
+```ts
+// Files: all paths are workspace-relative.
+const file = await agent.files.read("src/main.py");
+await agent.files.write("src/generated.py", "print('ARC')\\n");
+const files = await agent.files.list({ pattern: "**/*.py", limit: 100 });
+
+// Sandbox: bubblewrap is required; the SDK never silently executes unsandboxed.
+const status = await agent.sandbox.status();
+const result = await agent.sandbox.run(["python", "-m", "pytest"], {
+  cwd: ".",
+  timeoutS: 120,
+});
+const process = await agent.sandbox.startProcess(["python", "-m", "http.server", "8000"]);
+const output = await agent.sandbox.processOutput(process.process_id);
+await agent.sandbox.stopProcess(process.process_id);
+
+// Packages use the sandbox's persistent virtual environment.
+await agent.packages.install("requests>=2.31");
+const installed = await agent.packages.list();
+await agent.packages.uninstall("requests");
+```
+
+Direct file operations and sandbox/package methods are capability-gated too.
+For example, `agent.files.read()` rejects while the `files` capability is
+disabled. TypeScript does not need to implement or register a host tool for
+these SDK-owned functions.
+
+### Workspace and security behavior
+
+- File paths must be relative to `workspace.root`; parent traversal and
+  symlinks resolving outside the workspace are rejected.
+- `write_file` writes UTF-8 text atomically and is limited to 4 MiB (or the
+  configured file limit, whichever is smaller). The File API keeps the SDK's
+  existing configured input-size limit.
+- `list_files` is bounded to 500 results and excludes common dependency/cache
+  directories such as `.git`, `node_modules`, `.venv` and `.arc-sandbox`.
+- The sandbox requires Linux, bubblewrap (`bwrap`) and `prlimit`. If these are
+  unavailable, execution fails closed.
+- The sandbox has no network access by default. Set
+  `workspace.share_network: true` only when package installation or another
+  command genuinely needs network access.
+- Package installation accepts package names and version constraints, not
+  arbitrary URLs or filesystem paths. Packages are installed into the
+  workspace-persistent sandbox virtual environment.
+- Disabling a capability hides its Agent tools and rejects corresponding
+  direct resource calls. It does not terminate a process that was already
+  started; use the explicit process stop method.
+

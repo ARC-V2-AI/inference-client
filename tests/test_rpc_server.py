@@ -8,6 +8,7 @@ from typing import Any
 
 import arc_v2_inference_client.rpc.server as rpc_server
 from arc_v2_inference_client.rpc.server import RpcServer
+from arc_v2_inference_client.tools import ensure_tool
 
 
 class FakeNotes:
@@ -70,6 +71,7 @@ class FakeAgent:
         self.tools = {item.name: item for item in tools}
         self.available_tool_names = tuple(self.tools)
         self.memory_enabled = bool(options.get("memory", False))
+        self.memory_namespace = options.get("memory_namespace", "default")
         self.session_id = options.get("session_id")
         self.title = options.get("title", "New conversation")
         self.warning = None
@@ -112,11 +114,16 @@ class FakeAgent:
         self.runtime_context = FakeContext()
         return self.runtime_context
 
+    def add_tools(self, tools: list[Any]) -> None:
+        for item in tools:
+            spec = ensure_tool(item)
+            self.tools[spec.name] = spec
+
     def set_available_tools(self, names: list[str]) -> None:
         unknown = set(names).difference(self.tools)
         if unknown:
             raise ValueError(f"unknown tools: {unknown}")
-        self.available_tool_names = tuple(names)
+        self.available_tool_names = tuple(name for name in self.tools if name in set(names))
 
 
 class FakeSessions:
@@ -322,3 +329,80 @@ def test_agent_info_compaction_and_attachment_methods() -> None:
         assert attached == {"attached": True, "attachment_count": 1}
 
     asyncio.run(run())
+
+
+def test_native_capabilities_can_be_toggled_without_recreating_agent() -> None:
+    async def run() -> None:
+        server = RpcServer(client=FakeClient(), input_stream=io.StringIO(), output_stream=io.StringIO())
+        created = await server._create_agent({
+            "options": {},
+            "tools": [{
+                "name": "host_echo",
+                "description": "Host callback remains registered",
+                "parameters": {"type": "object", "properties": {}},
+            }],
+        })
+        agent_id = created["agent_id"]
+        entry = server._agents[agent_id]
+        original_agent = entry.agent
+
+        state = await server._dispatch(
+            "agent.capabilities.enable",
+            {"agent_id": agent_id, "names": ["memory"]},
+            "1",
+        )
+        assert state["capabilities"]["memory"]["enabled"] is True
+        assert entry.agent is original_agent
+        assert "memory" in entry.agent.available_tool_names
+        assert "host_echo" in entry.agent.available_tool_names
+
+        state = await server._dispatch(
+            "agent.capabilities.disable",
+            {"agent_id": agent_id, "names": ["memory"]},
+            "2",
+        )
+        assert state["capabilities"]["memory"]["enabled"] is False
+        assert "memory" not in entry.agent.available_tool_names
+        assert "host_echo" in entry.agent.available_tool_names
+
+        state = await server._dispatch(
+            "agent.capabilities.enable",
+            {"agent_id": agent_id, "names": ["memory"]},
+            "3",
+        )
+        assert state["capabilities"]["memory"]["enabled"] is True
+        assert entry.agent is original_agent
+
+    asyncio.run(run())
+
+
+def test_workspace_capability_requires_root_at_agent_creation() -> None:
+    async def run() -> None:
+        server = RpcServer(client=FakeClient(), input_stream=io.StringIO(), output_stream=io.StringIO())
+        try:
+            await server._create_agent({
+                "options": {},
+                "capabilities": {"files": True},
+                "tools": [],
+            })
+        except Exception as exc:
+            assert "workspace.root" in str(exc)
+        else:
+            raise AssertionError("workspace capabilities must require workspace.root")
+
+    asyncio.run(run())
+
+
+def test_legacy_tools_set_keeps_its_response_shape_with_capability_registry() -> None:
+    async def run() -> None:
+        server = RpcServer(client=FakeClient(), input_stream=io.StringIO(), output_stream=io.StringIO())
+        created = await server._create_agent({"options": {}, "tools": []})
+        result = await server._dispatch(
+            "agent.tools.set",
+            {"agent_id": created["agent_id"], "names": ["notes"]},
+            "1",
+        )
+        assert result == {"available": ["notes"]}
+
+    asyncio.run(run())
+

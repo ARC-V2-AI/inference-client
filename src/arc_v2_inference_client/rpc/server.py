@@ -14,6 +14,7 @@ from typing import Any, TextIO
 from ..agent import AsyncAgent
 from ..client import AsyncInferenceClient
 from ..tools import Tool
+from .capabilities import AgentCapabilityRegistry
 from .protocol import (
     MAX_MESSAGE_BYTES,
     PROTOCOL_NAME,
@@ -49,6 +50,7 @@ _RUNTIME_METHODS = {"status", "capabilities", "version", "memory"}
 class _AgentEntry:
     agent: AsyncAgent
     lock: asyncio.Lock
+    capabilities: AgentCapabilityRegistry | None = None
     active_request_id: str | None = None
     active_task: asyncio.Task[Any] | None = None
 
@@ -123,6 +125,11 @@ class RpcServer:
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
             for entry in self._agents.values():
+                if entry.capabilities is not None:
+                    try:
+                        await entry.capabilities.aclose()
+                    except Exception:
+                        pass
                 try:
                     await entry.agent.areset()
                 except Exception:
@@ -267,6 +274,7 @@ class RpcServer:
                     "agent.create", "agent.chat", "agent.stream", "agent.cancel",
                     "agent.state", "agent.notes", "agent.context", "agent.compaction",
                     "agent.attachments", "agent.sessions", "agent.host_tools",
+                    "agent.capabilities", "agent.files", "agent.sandbox", "agent.packages",
                     "memory", "runtime", "sessions",
                 ],
             }
@@ -314,6 +322,41 @@ class RpcServer:
             raise RpcFault(-32004, f"Unknown agent: {agent_id}")
         agent = entry.agent
 
+        if method.startswith("agent.capabilities."):
+            controller = entry.capabilities
+            if controller is None:
+                raise RpcFault(-32005, "Agent capability registry is unavailable")
+            operation = method.removeprefix("agent.capabilities.")
+            if operation == "list":
+                return controller.list()
+            if operation in {"enable", "disable", "set"}:
+                names = params.get("names")
+                if not isinstance(names, list) or not all(isinstance(item, str) for item in names):
+                    raise RpcFault(-32602, "names must be an array of capability names")
+                # This update is deliberately not guarded by entry.lock. The SDK
+                # refreshes the tool definitions each model turn, so capabilities
+                # can change while a streamed turn is in progress.
+                if operation == "enable":
+                    return controller.enable(names)
+                if operation == "disable":
+                    return controller.disable(names)
+                return controller.set(names)
+            raise RpcFault(-32601, f"Method not found: {method}")
+        if method.startswith(("agent.files.", "agent.sandbox.", "agent.packages.")):
+            controller = entry.capabilities
+            if controller is None:
+                raise RpcFault(-32005, "Agent capability registry is unavailable")
+            namespace, operation = method.split(".", 2)[1:]
+            resource_operation = {
+                "files": f"files.{operation}",
+                "sandbox": f"sandbox.{operation}",
+                "packages": f"packages.{operation}",
+            }[namespace]
+            try:
+                return await controller.call(resource_operation, params)
+            except KeyError:
+                raise RpcFault(-32601, f"Method not found: {method}") from None
+
         if method == "agent.cancel":
             task = entry.active_task
             cancelled = bool(
@@ -327,6 +370,8 @@ class RpcServer:
             if task is not None and not task.done() and task is not asyncio.current_task():
                 task.cancel()
             async with entry.lock:
+                if entry.capabilities is not None:
+                    await entry.capabilities.aclose()
                 await agent.areset()
             self._agents.pop(agent_id, None)
             return {"closed": True, "agent_id": agent_id}
@@ -391,8 +436,10 @@ class RpcServer:
             names = params.get("names")
             if not isinstance(names, list) or not all(isinstance(item, str) for item in names):
                 raise RpcFault(-32602, "names must be an array of strings")
-            async with entry.lock:
-                agent.set_available_tools(names)
+            if entry.capabilities is not None:
+                state = entry.capabilities.set_available_tools(names)
+                return {"available": state["available_tools"]}
+            agent.set_available_tools(names)
             return {"available": list(agent.available_tool_names)}
         if method == "agent.info":
             return {
@@ -403,6 +450,7 @@ class RpcServer:
                 "memory_enabled": agent.memory_enabled,
                 "registered_tools": list(agent.tools),
                 "available_tools": list(agent.available_tool_names),
+                "capabilities": entry.capabilities.list() if entry.capabilities is not None else None,
                 "message_count": len(agent.messages),
                 "last_request_id": getattr(agent, "last_request_id", None),
             }
@@ -443,6 +491,8 @@ class RpcServer:
             return {"restored": True, "session_id": agent.session_id}
         if method == "agent.reset":
             async with entry.lock:
+                if entry.capabilities is not None:
+                    await entry.capabilities.aclose()
                 await agent.areset()
             return {"reset": True}
         if method == "agent.save":
@@ -571,15 +621,49 @@ class RpcServer:
                 "event": to_jsonable(event),
             })
 
+        workspace = params.get("workspace")
+        requested_capabilities = params.get("capabilities")
+        if workspace is not None and not isinstance(workspace, dict):
+            raise RpcFault(-32602, "workspace must be an object")
+        if requested_capabilities is not None and not isinstance(requested_capabilities, dict):
+            raise RpcFault(-32602, "capabilities must be an object")
+        effective_capabilities = {
+            "notes": bool(options.get("enable_notes", True)),
+            "memory": bool(options.get("memory", False)),
+        }
+        if requested_capabilities:
+            for name, enabled in requested_capabilities.items():
+                if name not in {"notes", "memory", "files", "sandbox", "python_packages"}:
+                    raise RpcFault(-32602, f"Unknown Agent capability: {name}")
+                if not isinstance(enabled, bool):
+                    raise RpcFault(-32602, f"capabilities.{name} must be a boolean")
+                effective_capabilities[name] = enabled
+        options["enable_notes"] = effective_capabilities["notes"]
+        options["memory"] = effective_capabilities["memory"]
+
         agent = self.client.agent(event_callback=on_event, tools=tool_specs, **options)
+        controller: AgentCapabilityRegistry | None = None
         entry = _AgentEntry(agent=agent, lock=asyncio.Lock())
-        self._agents[agent_id] = entry
         try:
+            controller = AgentCapabilityRegistry(
+                self.client,
+                agent,
+                host_tool_names=[tool.name for tool in tool_specs],
+                workspace=workspace,
+                requested=effective_capabilities,
+            )
+            entry.capabilities = controller
+            self._agents[agent_id] = entry
             await agent.initialize()
             if options.get("session_id"):
                 await agent.open_session(str(options["session_id"]))
         except Exception:
             self._agents.pop(agent_id, None)
+            if controller is not None:
+                try:
+                    await controller.aclose()
+                except Exception:
+                    pass
             try:
                 await agent.areset()
             except Exception:
@@ -592,7 +676,8 @@ class RpcServer:
             "registered_tools": list(agent.tools),
             "available_tools": list(agent.available_tool_names),
             "memory_enabled": agent.memory_enabled,
-            "notes_enabled": "notes" in agent.tools,
+            "notes_enabled": "notes" in agent.available_tool_names,
+            "capabilities": controller.list(),
         }
 
     async def _dispatch_sessions(self, method: str, params: dict[str, Any]) -> Any:
