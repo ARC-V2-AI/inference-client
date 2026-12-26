@@ -184,11 +184,11 @@ class RpcServer:
         request_id = f"host-{uuid.uuid4().hex}"
         future = asyncio.get_running_loop().create_future()
         self._pending_host_calls[request_id] = future
-        await self._write({
-            "jsonrpc": "2.0", "id": request_id,
-            "method": method, "params": params,
-        })
         try:
+            await self._write({
+                "jsonrpc": "2.0", "id": request_id,
+                "method": method, "params": params,
+            })
             return await asyncio.wait_for(future, timeout=self._host_tool_timeout)
         except asyncio.TimeoutError as exc:
             try:
