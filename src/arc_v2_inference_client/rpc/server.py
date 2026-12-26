@@ -304,6 +304,56 @@ class RpcServer:
                 await agent.areset()
             self._agents.pop(agent_id, None)
             return {"closed": True, "agent_id": agent_id}
+        if method.startswith("agent.notes."):
+            operation = method.removeprefix("agent.notes.")
+            if operation == "add":
+                return agent.notes.add(
+                    str(params.get("content") or ""),
+                    tags=params.get("tags"),
+                    priority=int(params.get("priority", 0)),
+                )
+            if operation == "update":
+                return agent.notes.update(
+                    str(params.get("note_id") or ""),
+                    content=params.get("content"),
+                    tags=params.get("tags"),
+                    priority=params.get("priority"),
+                )
+            if operation == "get":
+                return agent.notes.get(str(params.get("note_id") or ""))
+            if operation == "search":
+                return agent.notes.search(
+                    str(params.get("query") or ""),
+                    tags=params.get("tags"),
+                    limit=int(params.get("limit", 10)),
+                )
+            if operation == "clear":
+                return {"cleared": agent.notes.clear(params.get("note_id"))}
+            raise RpcFault(-32601, f"Method not found: {method}")
+        if method == "agent.context.create":
+            async with entry.lock:
+                context = await agent.create_runtime_context()
+            return {
+                "context_id": context.id,
+                "client_id": context.client_id,
+                "session_id": context.session_id,
+            }
+        if method.startswith("agent.context."):
+            operation = method.removeprefix("agent.context.")
+            context = agent.runtime_context
+            if context is None or getattr(context, "released", False):
+                raise RpcFault(-32005, "Agent has no active Runtime context")
+            if operation == "status":
+                return await context.status()
+            if operation == "suspend":
+                return await context.suspend()
+            if operation == "resume":
+                return await context.resume()
+            if operation == "release":
+                result = await context.release()
+                agent.runtime_context = None
+                return result
+            raise RpcFault(-32601, f"Method not found: {method}")
         if method == "agent.tools.list":
             return {
                 "registered": list(agent.tools),
