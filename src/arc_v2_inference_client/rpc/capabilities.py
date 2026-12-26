@@ -129,6 +129,9 @@ class AgentCapabilityRegistry:
                 self.enabled[name] = value
 
         self._register_tools()
+        # Package operations use the same OS sandbox as command execution.
+        if self.enabled["python_packages"]:
+            self.enabled["sandbox"] = True
         for name in WORKSPACE_CAPABILITIES:
             if self.enabled[name] and self.workspace is None:
                 raise ValueError(f"Capability {name!r} requires workspace.root")
@@ -277,6 +280,8 @@ class AgentCapabilityRegistry:
                 raise ValueError(f"Capability {name!r} requires workspace.root at Agent creation")
         for name in names:
             self.enabled[name] = True
+        if "python_packages" in names:
+            self.enabled["sandbox"] = True
         self._apply()
         return self.list()
 
@@ -285,6 +290,8 @@ class AgentCapabilityRegistry:
             self._validate_capability(name)
         for name in names:
             self.enabled[name] = False
+        if "sandbox" in names:
+            self.enabled["python_packages"] = False
         self._apply()
         return self.list()
 
@@ -297,6 +304,8 @@ class AgentCapabilityRegistry:
             if self.workspace is None:
                 raise ValueError(f"Capability {name!r} requires workspace.root at Agent creation")
         self.enabled = {name: name in selected for name in CAPABILITY_NAMES}
+        if self.enabled["python_packages"]:
+            self.enabled["sandbox"] = True
         self._apply()
         return self.list()
 
