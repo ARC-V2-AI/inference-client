@@ -8,8 +8,57 @@ from typing import Any
 from arc_v2_inference_client.rpc.server import RpcServer
 
 
+class FakeNotes:
+    def __init__(self) -> None:
+        self.items: dict[str, dict[str, Any]] = {}
+
+    def add(self, content: str, **kwargs: Any) -> dict[str, Any]:
+        note = {"id": "note-1", "content": content, **kwargs}
+        self.items[note["id"]] = note
+        return note
+
+    def update(self, note_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.items[note_id].update(kwargs)
+        return self.items[note_id]
+
+    def get(self, note_id: str) -> dict[str, Any]:
+        return self.items[note_id]
+
+    def search(self, query: str = "", **kwargs: Any) -> list[dict[str, Any]]:
+        return [item for item in self.items.values() if query in item["content"]]
+
+    def clear(self, note_id: str | None = None) -> int:
+        if note_id:
+            return int(self.items.pop(note_id, None) is not None)
+        count = len(self.items)
+        self.items.clear()
+        return count
+
+
+class FakeContext:
+    id = "context-1"
+    client_id = "client-1"
+    session_id = None
+    released = False
+
+    async def status(self) -> dict[str, Any]:
+        return {"status": "active"}
+
+    async def suspend(self) -> dict[str, Any]:
+        return {"status": "suspended"}
+
+    async def resume(self) -> dict[str, Any]:
+        return {"status": "active"}
+
+    async def release(self) -> dict[str, Any]:
+        self.released = True
+        return {"released": True}
+
+
 class FakeAgent:
     def __init__(self, *, tools: list[Any], event_callback: Any, **options: Any) -> None:
+        self.notes = FakeNotes()
+        self.runtime_context = None
         self.tools = {item.name: item for item in tools}
         self.available_tool_names = tuple(self.tools)
         self.memory_enabled = bool(options.get("memory", False))
@@ -24,7 +73,11 @@ class FakeAgent:
         return None
 
     async def areset(self) -> None:
-        return None
+        self.runtime_context = None
+
+    async def create_runtime_context(self) -> FakeContext:
+        self.runtime_context = FakeContext()
+        return self.runtime_context
 
     def set_available_tools(self, names: list[str]) -> None:
         unknown = set(names).difference(self.tools)
@@ -127,5 +180,39 @@ def test_builtin_tool_names_cannot_be_overridden() -> None:
             assert "reserved" in str(exc)
         else:
             raise AssertionError("the built-in memory tool must not be overridden")
+
+    asyncio.run(run())
+
+
+
+def test_agent_notes_and_runtime_context_methods() -> None:
+    async def run() -> None:
+        server = RpcServer(client=FakeClient(), input_stream=io.StringIO(), output_stream=io.StringIO())
+        created = await server._create_agent({"options": {}, "tools": []})
+        agent_id = created["agent_id"]
+
+        note = await server._dispatch(
+            "agent.notes.add", {"agent_id": agent_id, "content": "keep the API stable"}, "1"
+        )
+        assert note["content"] == "keep the API stable"
+        matches = await server._dispatch(
+            "agent.notes.search", {"agent_id": agent_id, "query": "API"}, "2"
+        )
+        assert len(matches) == 1
+
+        context = await server._dispatch("agent.context.create", {"agent_id": agent_id}, "3")
+        assert context["context_id"] == "context-1"
+        assert await server._dispatch("agent.context.status", {"agent_id": agent_id}, "4") == {
+            "status": "active"
+        }
+        await server._dispatch("agent.context.suspend", {"agent_id": agent_id}, "5")
+        await server._dispatch("agent.context.resume", {"agent_id": agent_id}, "6")
+        await server._dispatch("agent.context.release", {"agent_id": agent_id}, "7")
+        try:
+            await server._dispatch("agent.context.status", {"agent_id": agent_id}, "8")
+        except Exception as exc:
+            assert "no active Runtime context" in str(exc)
+        else:
+            raise AssertionError("released Runtime context should no longer be accessible")
 
     asyncio.run(run())
