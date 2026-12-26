@@ -424,6 +424,8 @@ class RpcServer:
             schema = item.get("parameters") or {"type": "object", "properties": {}}
             if not isinstance(name, str) or not name or name in names:
                 raise RpcFault(-32602, "Tool names must be non-empty and unique")
+            if name in {"notes", "memory"}:
+                raise RpcFault(-32602, f"The tool name {name!r} is reserved by the SDK")
             if not isinstance(description, str) or not isinstance(schema, dict):
                 raise RpcFault(-32602, f"Invalid tool definition: {name}")
             names.add(name)
