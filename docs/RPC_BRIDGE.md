@@ -19,8 +19,9 @@ remains minimal:
 uv add "arc-v2-inference-client[rpc] @ git+https://github.com/ARC-V2-AI/inference-client.git"
 ```
 
-The extra adds the `arc-inference-rpc` console command. It does not install
-FastAPI, Uvicorn, or a listening network server.
+The `rpc` extra is a dependency-free installation marker: the bridge uses only
+the standard library. The `arc-inference-rpc` console entry point ships with the
+SDK. No FastAPI, Uvicorn, or listening network server is installed.
 
 ## Start the worker
 
