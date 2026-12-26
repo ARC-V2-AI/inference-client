@@ -191,10 +191,19 @@ class RpcServer:
         try:
             return await asyncio.wait_for(future, timeout=self._host_tool_timeout)
         except asyncio.TimeoutError as exc:
-            self._pending_host_calls.pop(request_id, None)
+            try:
+                await self._notify("host.tool.cancel", {"request_id": request_id})
+            except Exception:
+                pass
             raise _RemoteToolError(
                 f"Host tool callback timed out after {self._host_tool_timeout:g}s"
             ) from exc
+        except asyncio.CancelledError:
+            try:
+                await self._notify("host.tool.cancel", {"request_id": request_id})
+            except Exception:
+                pass
+            raise
         finally:
             self._pending_host_calls.pop(request_id, None)
 
