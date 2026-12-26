@@ -219,3 +219,16 @@ def test_workspace_network_option_must_be_boolean(tmp_path):
             workspace={"root": str(tmp_path), "share_network": "false"},
         )
 
+
+def test_legacy_tools_set_can_select_individual_native_tools(tmp_path):
+    agent, registry = make_registry(tmp_path)
+
+    state = registry.set_available_tools(["host_lookup", "read_file"])
+    assert state["available_tools"] == ["host_lookup", "read_file"]
+    assert state["capabilities"]["files"]["enabled"] is False
+
+    state = registry.enable(["files"])
+    assert state["capabilities"]["files"]["enabled"] is True
+    assert "host_lookup" in state["available_tools"]
+    assert set(("read_file", "write_file", "list_files")).issubset(state["available_tools"])
+
