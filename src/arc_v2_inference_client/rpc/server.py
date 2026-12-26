@@ -240,8 +240,8 @@ class RpcServer:
                 "sdk_version": self._sdk_version(),
                 "capabilities": [
                     "agent.create", "agent.chat", "agent.stream", "agent.cancel",
-                    "agent.state", "agent.sessions", "agent.host_tools", "memory",
-                    "runtime", "sessions",
+                    "agent.state", "agent.notes", "agent.context", "agent.sessions",
+                    "agent.host_tools", "memory", "runtime", "sessions",
                 ],
             }
         if method == "system.ping":
