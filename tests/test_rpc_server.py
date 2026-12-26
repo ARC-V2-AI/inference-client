@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from dataclasses import dataclass
 from typing import Any
 
 import arc_v2_inference_client.rpc.server as rpc_server
@@ -56,6 +57,12 @@ class FakeContext:
         return {"released": True}
 
 
+@dataclass
+class FakeStreamEvent:
+    type: str
+    text: str
+
+
 class FakeAgent:
     def __init__(self, *, tools: list[Any], event_callback: Any, **options: Any) -> None:
         self.notes = FakeNotes()
@@ -66,6 +73,15 @@ class FakeAgent:
         self.session_id = options.get("session_id")
         self.event_callback = event_callback
         self.options = options
+        self.last_result = None
+
+    async def run(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        self.last_result = {"text": f"answer: {prompt}"}
+        return self.last_result
+
+    async def stream(self, prompt: str, **kwargs: Any):
+        yield FakeStreamEvent("text", f"stream: {prompt}")
+        self.last_result = {"text": f"stream: {prompt}"}
 
     async def initialize(self) -> "FakeAgent":
         return self
@@ -230,5 +246,35 @@ def test_read_frame_rejects_oversized_input_without_consuming_next_frame(monkeyp
         )
         assert await server._read_frame() is None
         assert await server._read_frame() == "{}\n"
+
+    asyncio.run(run())
+
+
+
+def test_agent_chat_and_stream_dispatch() -> None:
+    async def run() -> None:
+        output = io.StringIO()
+        server = RpcServer(client=FakeClient(), input_stream=io.StringIO(), output_stream=output)
+        created = await server._create_agent({"options": {}, "tools": []})
+        agent_id = created["agent_id"]
+
+        result = await server._dispatch_agent(
+            "agent.chat",
+            {"agent_id": agent_id, "prompt": "hello", "options": {}},
+            "chat-1",
+        )
+        assert result == {"text": "answer: hello"}
+
+        stream_result = await server._dispatch_agent(
+            "agent.stream",
+            {"agent_id": agent_id, "prompt": "world", "options": {}},
+            "stream-1",
+        )
+        assert stream_result == {"text": "stream: world"}
+        frames = [json.loads(line) for line in output.getvalue().splitlines()]
+        stream_frames = [frame for frame in frames if frame.get("method") == "rpc.event"]
+        assert len(stream_frames) == 1
+        assert stream_frames[0]["params"]["request_id"] == "stream-1"
+        assert stream_frames[0]["params"]["event"]["text"] == "stream: world"
 
     asyncio.run(run())
