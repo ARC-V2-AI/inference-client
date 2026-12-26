@@ -323,17 +323,17 @@ class AgentCapabilityRegistry:
         return self.list()
 
     def set_available_tools(self, names: Sequence[str]) -> dict[str, Any]:
-        """Preserve the legacy exact tool-surface override, including partial groups."""
+        """Preserve the legacy exact tool-surface override, including partial groups.
+
+        This low-level API controls only model-visible tools. It does not implicitly
+        grant an underlying capability or change Memory/Notes behavior.
+        """
         selected = set(names)
         unknown = selected.difference(self.agent.tools)
         if unknown:
             raise ValueError("Unknown tools: " + ", ".join(sorted(unknown)))
         self._custom_tools = selected.difference(ALL_NATIVE_TOOL_NAMES)
         self._legacy_override = selected
-        for name, tool_names in CAPABILITY_TOOLS.items():
-            self.enabled[name] = set(tool_names).issubset(selected)
-        if self.enabled["python_packages"]:
-            self.enabled["sandbox"] = True
         self._apply()
         return self.list()
 
