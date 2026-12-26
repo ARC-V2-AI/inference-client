@@ -226,9 +226,11 @@ def test_legacy_tools_set_can_select_individual_native_tools(tmp_path):
     state = registry.set_available_tools(["host_lookup", "read_file"])
     assert state["available_tools"] == ["host_lookup", "read_file"]
     assert state["capabilities"]["files"]["enabled"] is False
+    assert state["capabilities"]["notes"]["enabled"] is True
 
     state = registry.enable(["files"])
     assert state["capabilities"]["files"]["enabled"] is True
+    assert state["capabilities"]["notes"]["enabled"] is True
     assert "host_lookup" in state["available_tools"]
     assert set(("read_file", "write_file", "list_files")).issubset(state["available_tools"])
 
