@@ -5,6 +5,7 @@ import io
 import json
 from typing import Any
 
+import arc_v2_inference_client.rpc.server as rpc_server
 from arc_v2_inference_client.rpc.server import RpcServer
 
 
@@ -214,5 +215,20 @@ def test_agent_notes_and_runtime_context_methods() -> None:
             assert "no active Runtime context" in str(exc)
         else:
             raise AssertionError("released Runtime context should no longer be accessible")
+
+    asyncio.run(run())
+
+
+
+def test_read_frame_rejects_oversized_input_without_consuming_next_frame(monkeypatch: Any) -> None:
+    async def run() -> None:
+        monkeypatch.setattr(rpc_server, "MAX_MESSAGE_BYTES", 8)
+        server = RpcServer(
+            client=FakeClient(),
+            input_stream=io.StringIO("123456789\\n{}\\n"),
+            output_stream=io.StringIO(),
+        )
+        assert await server._read_frame() is None
+        assert await server._read_frame() == "{}\\n"
 
     asyncio.run(run())
