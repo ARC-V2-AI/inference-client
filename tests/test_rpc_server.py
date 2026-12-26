@@ -8,6 +8,7 @@ from typing import Any
 
 import arc_v2_inference_client.rpc.server as rpc_server
 from arc_v2_inference_client.rpc.server import RpcServer
+from arc_v2_inference_client.tools import ensure_tool
 
 
 class FakeNotes:
@@ -115,7 +116,8 @@ class FakeAgent:
 
     def add_tools(self, tools: list[Any]) -> None:
         for item in tools:
-            self.tools[item.name] = item
+            spec = ensure_tool(item)
+            self.tools[spec.name] = spec
 
     def set_available_tools(self, names: list[str]) -> None:
         unknown = set(names).difference(self.tools)
