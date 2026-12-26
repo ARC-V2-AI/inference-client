@@ -198,11 +198,11 @@ def test_dynamic_memory_toggle_updates_agent_memory_state_and_preserves_host_too
     assert "host_lookup" in agent.available_tool_names
 
 
-def test_legacy_set_available_tools_maps_native_tools_to_capability_groups(tmp_path):
+def test_legacy_set_available_tools_overrides_only_the_tool_surface(tmp_path):
     agent, registry = make_registry(tmp_path)
 
     state = registry.set_available_tools(["host_lookup", "notes", "read_file", "write_file", "list_files"])
-    assert state["capabilities"]["files"]["enabled"] is True
+    assert state["capabilities"]["files"]["enabled"] is False
     assert state["capabilities"]["notes"]["enabled"] is True
     assert state["capabilities"]["sandbox"]["enabled"] is False
     assert "host_lookup" in agent.available_tool_names
