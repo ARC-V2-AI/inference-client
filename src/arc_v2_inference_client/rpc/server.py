@@ -393,6 +393,43 @@ class RpcServer:
             async with entry.lock:
                 agent.set_available_tools(names)
             return {"available": list(agent.available_tool_names)}
+        if method == "agent.info":
+            return {
+                "agent_id": agent_id,
+                "session_id": agent.session_id,
+                "title": agent.title,
+                "warning": agent.warning,
+                "memory_enabled": agent.memory_enabled,
+                "registered_tools": list(agent.tools),
+                "available_tools": list(agent.available_tool_names),
+                "message_count": len(agent.messages),
+                "last_request_id": getattr(agent, "last_request_id", None),
+            }
+        if method == "agent.messages.list":
+            async with entry.lock:
+                return agent.messages
+        if method == "agent.compact":
+            options = {
+                "keep_recent_turns": int(params.get("keep_recent_turns", 4)),
+                "max_summary_tokens": int(params.get("max_summary_tokens", 512)),
+            }
+            if params.get("summary") is not None:
+                if not isinstance(params["summary"], dict):
+                    raise RpcFault(-32602, "summary must be an object")
+                options["summary"] = params["summary"]
+            if params.get("request_overrides") is not None:
+                if not isinstance(params["request_overrides"], dict):
+                    raise RpcFault(-32602, "request_overrides must be an object")
+                options["request_overrides"] = params["request_overrides"]
+            async with entry.lock:
+                return await agent.compact(**options)
+        if method == "agent.attachment.add_reference":
+            reference = params.get("reference")
+            if not isinstance(reference, dict):
+                raise RpcFault(-32602, "reference must be an object")
+            async with entry.lock:
+                agent.add_attachment_reference(reference)
+            return {"attached": True, "attachment_count": len(agent.attachments)}
         if method == "agent.state.get":
             async with entry.lock:
                 return agent.export_state()
