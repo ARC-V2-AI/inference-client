@@ -103,8 +103,14 @@ class AgentCapabilityRegistry:
             self.workspace = Path(root).expanduser().resolve()
             if not self.workspace.exists() or not self.workspace.is_dir():
                 raise ValueError(f"workspace root is not an existing directory: {self.workspace}")
-            self.share_network = bool(workspace.get("share_network", False))
-            self.file_max_bytes = int(workspace.get("file_max_bytes", self.file_max_bytes))
+            share_network = workspace.get("share_network", False)
+            if not isinstance(share_network, bool):
+                raise ValueError("workspace.share_network must be a boolean")
+            self.share_network = share_network
+            file_max_bytes = workspace.get("file_max_bytes", self.file_max_bytes)
+            if isinstance(file_max_bytes, bool) or not isinstance(file_max_bytes, int):
+                raise ValueError("workspace.file_max_bytes must be an integer")
+            self.file_max_bytes = file_max_bytes
             if not 1 <= self.file_max_bytes <= 20 * 1024 * 1024:
                 raise ValueError("workspace.file_max_bytes must be between 1 and 20 MiB")
 
