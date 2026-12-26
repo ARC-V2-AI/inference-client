@@ -4265,6 +4265,7 @@ class AsyncAgent:
                     yield event
                 return
 
+            loop_detection: dict[str, Any] | None = None
             for call in response.tool_calls:
                 if trace:
                     trace_events.append(AgentEvent("tool_call_started", {
