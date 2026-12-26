@@ -107,6 +107,8 @@ Events are sent as `rpc.event` notifications. `params` contains `request_id`,
 | `agent.open_session` | Restore a saved session. |
 | `agent.state.get` / `agent.state.restore` | Export/restore the SDK's versioned Agent state. |
 | `agent.tools.list` / `agent.tools.set` | Inspect and change the visible tool surface. |
+| `agent.notes.add/update/get/search/clear` | Manage task-scoped Agent Notes. |
+| `agent.context.create/status/suspend/resume/release` | Manage the Agent's optional retained Runtime context. |
 | `agent.run_python` | Use the SDK's opt-in validated Python tool-program path. |
 | `agent.run_subagent` | Run the SDK's sequential delegated Agent. |
 | `agent.reset` / `agent.close` | Reset or release an Agent. |
@@ -116,6 +118,17 @@ Events are sent as `rpc.event` notifications. `params` contains `request_id`,
 `name`, `description` and a JSON Schema `parameters` object. The Python side
 registers a local proxy `Tool`; when the Agent selects it, the proxy requests
 `host.tool.execute` from the TypeScript host.
+
+### Agent Notes and Runtime contexts
+
+The `agent.notes.*` methods call the Agent's existing `AgentNotes` scratchpad.
+These notes are scoped to the Agent task and remain distinct from long-term ARC
+Memory. Notes operations are serialized with turns on the same Agent.
+
+The `agent.context.*` methods manage the optional retained Runtime context owned
+by the Agent. Context operations are also serialized with Agent turns. The
+session transcript remains durable in the SDK SessionStore; Runtime KV snapshots
+are only process-local accelerators.
 
 ### Sessions
 
