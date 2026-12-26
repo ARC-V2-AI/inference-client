@@ -56,6 +56,11 @@ class FakeAgent:
         self.tools = {}
         self._available = []
 
+        def host_lookup() -> str:
+            return "host"
+
+        self.add_tools([host_lookup])
+
     @property
     def available_tool_names(self):
         return tuple(self._available)
