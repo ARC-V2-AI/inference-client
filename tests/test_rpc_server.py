@@ -71,11 +71,27 @@ class FakeAgent:
         self.available_tool_names = tuple(self.tools)
         self.memory_enabled = bool(options.get("memory", False))
         self.session_id = options.get("session_id")
+        self.title = options.get("title", "New conversation")
+        self.warning = None
+        self._messages: list[dict[str, Any]] = []
+        self.attachments: list[dict[str, Any]] = []
+        self.last_request_id = None
         self.event_callback = event_callback
         self.options = options
         self.last_result = None
 
+    @property
+    def messages(self) -> list[dict[str, Any]]:
+        return list(self._messages)
+
+    def add_attachment_reference(self, reference: dict[str, Any]) -> None:
+        self.attachments.append(dict(reference))
+
+    async def compact(self, **kwargs: Any) -> dict[str, Any]:
+        return {"compacted": True, **kwargs}
+
     async def run(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        self._messages.append({"role": "user", "content": prompt})
         self.last_result = {"text": f"answer: {prompt}"}
         return self.last_result
 
@@ -276,5 +292,33 @@ def test_agent_chat_and_stream_dispatch() -> None:
         assert len(stream_frames) == 1
         assert stream_frames[0]["params"]["request_id"] == "stream-1"
         assert stream_frames[0]["params"]["event"]["text"] == "stream: world"
+
+    asyncio.run(run())
+
+
+
+def test_agent_info_compaction_and_attachment_methods() -> None:
+    async def run() -> None:
+        server = RpcServer(client=FakeClient(), input_stream=io.StringIO(), output_stream=io.StringIO())
+        created = await server._create_agent({"options": {}, "tools": []})
+        agent_id = created["agent_id"]
+
+        info = await server._dispatch_agent("agent.info", {"agent_id": agent_id}, "1")
+        assert info["agent_id"] == agent_id
+        assert info["message_count"] == 0
+
+        compacted = await server._dispatch_agent(
+            "agent.compact",
+            {"agent_id": agent_id, "keep_recent_turns": 3},
+            "2",
+        )
+        assert compacted == {"compacted": True, "keep_recent_turns": 3, "max_summary_tokens": 512}
+
+        attached = await server._dispatch_agent(
+            "agent.attachment.add_reference",
+            {"agent_id": agent_id, "reference": {"uri": "arc://asset/1"}},
+            "3",
+        )
+        assert attached == {"attached": True, "attachment_count": 1}
 
     asyncio.run(run())
