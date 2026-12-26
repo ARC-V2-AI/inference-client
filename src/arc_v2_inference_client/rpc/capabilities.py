@@ -318,6 +318,8 @@ class AgentCapabilityRegistry:
         self._custom_tools = selected.difference(ALL_NATIVE_TOOL_NAMES)
         for name, tool_names in CAPABILITY_TOOLS.items():
             self.enabled[name] = set(tool_names).issubset(selected)
+        if self.enabled["python_packages"]:
+            self.enabled["sandbox"] = True
         self._apply()
         return self.list()
 
