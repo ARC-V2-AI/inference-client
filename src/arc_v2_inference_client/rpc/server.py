@@ -90,10 +90,10 @@ class RpcServer:
         self._event_writer_task = asyncio.create_task(self._event_writer())
         try:
             while not self._closing:
-                line = await asyncio.to_thread(self._input.readline)
+                line = await self._read_frame()
                 if line == "":
                     break
-                if len(line.encode("utf-8", errors="replace")) > MAX_MESSAGE_BYTES:
+                if line is None:
                     await self._write(error_response(None, -32600, "Message too large"))
                     continue
                 try:
@@ -141,6 +141,31 @@ class RpcServer:
                 await asyncio.gather(self._event_writer_task, return_exceptions=True)
             if self._owns_client:
                 await self.client.aclose()
+
+    async def _read_frame(self) -> str | None:
+        """Read one bounded JSONL frame; return None for an oversized frame."""
+        chunks: list[str] = []
+        size_bytes = 0
+        oversized = False
+        while True:
+            # A bounded chunk size prevents a single untrusted line from being
+            # fully allocated before its byte length is checked.
+            piece = await asyncio.to_thread(self._input.readline, 64 * 1024)
+            if piece == "":
+                if not chunks and not oversized:
+                    return ""
+                break
+            if not oversized:
+                piece_size = len(piece.encode("utf-8", errors="replace"))
+                if size_bytes + piece_size > MAX_MESSAGE_BYTES:
+                    oversized = True
+                    chunks.clear()
+                else:
+                    chunks.append(piece)
+                    size_bytes += piece_size
+            if piece.endswith("\n"):
+                break
+        return None if oversized else "".join(chunks)
 
     async def _event_writer(self) -> None:
         while True:
