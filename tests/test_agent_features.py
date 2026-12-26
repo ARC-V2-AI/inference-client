@@ -1937,3 +1937,95 @@ def test_public_tool_completion_preview_is_bounded():
     assert len(event.data["result_preview"]) == 12_000
     assert event.data["result_truncated"] is True
 
+
+def test_stream_executes_tool_calls_without_unbound_loop_detection(tmp_path):
+    tool_calls = []
+    request_count = 0
+
+    @tool
+    def record_step(value: str) -> str:
+        tool_calls.append(value)
+        return f"recorded: {value}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={})
+
+        request_count += 1
+        if request_count == 1:
+            chunks = [
+                {
+                    "id": "chat-tool-1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call-record-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "record_step",
+                                    "arguments": json.dumps({"value": "streamed tool executed"}),
+                                },
+                            }],
+                        },
+                        "finish_reason": None,
+                    }],
+                },
+                {
+                    "id": "chat-tool-1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "tool_calls",
+                    }],
+                },
+            ]
+        else:
+            chunks = [
+                {
+                    "id": "chat-final",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "Tool executed successfully."},
+                        "finish_reason": None,
+                    }],
+                },
+                {
+                    "id": "chat-final",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "stop",
+                    }],
+                },
+            ]
+
+        body = "".join("data: " + json.dumps(item) + "\\n\\n" for item in chunks)
+        body += "data: [DONE]\\n\\n"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=body.encode(),
+        )
+
+    with InferenceClient(
+        config=_config(tmp_path),
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        agent = client.agent(
+            instructions="Use the provided tool when requested.",
+            tools=[record_step],
+            memory=False,
+            enable_notes=False,
+            max_iterations=3,
+        )
+        list(agent.stream("Call record_step once, then summarize.", trace=True))
+
+    assert request_count == 2
+    assert tool_calls == ["streamed tool executed"]
+    assert agent.last_result is not None
+    assert agent.last_result.text == "Tool executed successfully."
+
