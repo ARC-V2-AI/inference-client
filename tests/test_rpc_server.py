@@ -225,10 +225,10 @@ def test_read_frame_rejects_oversized_input_without_consuming_next_frame(monkeyp
         monkeypatch.setattr(rpc_server, "MAX_MESSAGE_BYTES", 8)
         server = RpcServer(
             client=FakeClient(),
-            input_stream=io.StringIO("123456789\\n{}\\n"),
+            input_stream=io.StringIO("123456789\n{}\n"),
             output_stream=io.StringIO(),
         )
         assert await server._read_frame() is None
-        assert await server._read_frame() == "{}\\n"
+        assert await server._read_frame() == "{}\n"
 
     asyncio.run(run())
