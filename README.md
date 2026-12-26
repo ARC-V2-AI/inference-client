@@ -10,6 +10,7 @@ The client provides stateless chat/completion requests, streaming, token/context
 
 ## Contents
 
+- [Optional TypeScript RPC bridge](docs/RPC_BRIDGE.md)
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Token and context control](#token-and-context-control)
@@ -25,6 +26,7 @@ The client provides stateless chat/completion requests, streaming, token/context
 - [API surface](#api-surface)
 - [Documentation](#documentation)
 - [Design boundaries](#design-boundaries)
+- [Optional TypeScript RPC bridge](#optional-typescript-rpc-bridge)
 
 ## Install
 
@@ -343,3 +345,20 @@ not load `.env` files automatically.
 - Runtime KV snapshots: bounded process-local acceleration only; never the sole transcript archive.
 
 Keep the Runtime bound to localhost or behind an authenticated gateway. Runtime and Memory credentials are configured separately.
+
+## Optional TypeScript RPC bridge
+
+The SDK includes an optional JSON-RPC worker for local Bun/TypeScript applications.
+Install the RPC extra and start the worker from your uv project:
+
+```bash
+uv add "arc-v2-inference-client[rpc]"
+uv run arc-inference-rpc
+```
+
+The worker exposes the existing `AsyncAgent`, Notes, ARC Memory integration,
+tool registry, sessions and Runtime inspection over JSON Lines on stdin/stdout.
+The `rpc` extra is a dependency-free install marker; the console entry point ships
+with the SDK. It does not start an HTTP server or add a runtime dependency.
+
+See [Local JSON-RPC Bridge](docs/RPC_BRIDGE.md) for the protocol and method reference.
