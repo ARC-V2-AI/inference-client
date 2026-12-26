@@ -207,3 +207,15 @@ def test_legacy_set_available_tools_maps_native_tools_to_capability_groups(tmp_p
     assert state["capabilities"]["sandbox"]["enabled"] is False
     assert "host_lookup" in agent.available_tool_names
     assert "read_file" in agent.available_tool_names
+
+
+def test_workspace_network_option_must_be_boolean(tmp_path):
+    agent = FakeAgent()
+    with pytest.raises(ValueError, match="share_network must be a boolean"):
+        AgentCapabilityRegistry(
+            FakeClient(),
+            agent,
+            host_tool_names=[],
+            workspace={"root": str(tmp_path), "share_network": "false"},
+        )
+
