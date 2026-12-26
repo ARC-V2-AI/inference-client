@@ -19,9 +19,14 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.version:
-        from arc_v2_inference_client import __version__
         from .protocol import PROTOCOL_VERSION
-        print(f"ARC Inference Client {__version__} (RPC {PROTOCOL_VERSION})")
+        try:
+            from importlib.metadata import version
+            sdk_version = version("arc-v2-inference-client")
+        except Exception:
+            from arc_v2_inference_client import __version__
+            sdk_version = str(__version__)
+        print(f"ARC Inference Client {sdk_version} (RPC {PROTOCOL_VERSION})")
         return
 
     if args.runtime_url:
