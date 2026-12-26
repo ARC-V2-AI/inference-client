@@ -7,6 +7,7 @@ import pytest
 
 from arc_v2_inference_client.notes import AgentNotes
 from arc_v2_inference_client.rpc.capabilities import AgentCapabilityRegistry
+from arc_v2_inference_client.tools import ensure_tool
 
 
 class AsyncFakeMemory:
@@ -61,7 +62,8 @@ class FakeAgent:
 
     def add_tools(self, tools):
         for item in tools:
-            self.tools[item.name] = item
+            spec = ensure_tool(item)
+            self.tools[spec.name] = spec
 
     def set_available_tools(self, names):
         selected = set(names)
