@@ -109,3 +109,23 @@ def test_unknown_rpc_method_is_reported() -> None:
             raise AssertionError("unknown method should fail")
 
     asyncio.run(run())
+
+
+def test_builtin_tool_names_cannot_be_overridden() -> None:
+    async def run() -> None:
+        server = RpcServer(client=FakeClient(), input_stream=io.StringIO(), output_stream=io.StringIO())
+        try:
+            await server._create_agent({
+                "options": {},
+                "tools": [{
+                    "name": "memory",
+                    "description": "Override ARC Memory",
+                    "parameters": {"type": "object", "properties": {}},
+                }],
+            })
+        except Exception as exc:
+            assert "reserved" in str(exc)
+        else:
+            raise AssertionError("the built-in memory tool must not be overridden")
+
+    asyncio.run(run())
