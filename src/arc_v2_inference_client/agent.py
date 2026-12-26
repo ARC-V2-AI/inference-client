@@ -1619,7 +1619,7 @@ class Agent:
     def _prepare_user_content(self, prompt: str) -> str:
         self._ensure_memory_context()
         blocks = [prompt]
-        if self.notes.reminder_due():
+        if "notes" in self.available_tool_names and self.notes.reminder_due():
             self._emit_local_event("note_reminder_due", {
                 "stage": "notes", "status": "pending", "note_count": len(self.notes.serialize().get("notes", [])),
             })
@@ -3166,7 +3166,7 @@ class AsyncAgent:
     async def _prepare_user_content(self, prompt: str) -> str:
         await self._ensure_memory_context()
         blocks = [prompt]
-        if self.notes.reminder_due():
+        if "notes" in self.available_tool_names and self.notes.reminder_due():
             self._emit_local_event("note_reminder_due", {
                 "stage": "notes", "status": "pending", "note_count": len(self.notes.serialize().get("notes", [])),
             })
