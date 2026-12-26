@@ -437,7 +437,8 @@ class RpcServer:
             if not isinstance(names, list) or not all(isinstance(item, str) for item in names):
                 raise RpcFault(-32602, "names must be an array of strings")
             if entry.capabilities is not None:
-                return entry.capabilities.set_available_tools(names)
+                state = entry.capabilities.set_available_tools(names)
+                return {"available": state["available_tools"]}
             agent.set_available_tools(names)
             return {"available": list(agent.available_tool_names)}
         if method == "agent.info":
