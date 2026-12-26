@@ -358,6 +358,7 @@ uv run arc-inference-rpc
 
 The worker exposes the existing `AsyncAgent`, Notes, ARC Memory integration,
 tool registry, sessions and Runtime inspection over JSON Lines on stdin/stdout.
-It does not start an HTTP server or add a runtime dependency.
+The `rpc` extra is a dependency-free install marker; the console entry point ships
+with the SDK. It does not start an HTTP server or add a runtime dependency.
 
 See [Local JSON-RPC Bridge](docs/RPC_BRIDGE.md) for the protocol and method reference.
