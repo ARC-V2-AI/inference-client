@@ -362,3 +362,17 @@ The `rpc` extra is a dependency-free install marker; the console entry point shi
 with the SDK. It does not start an HTTP server or add a runtime dependency.
 
 See [Local JSON-RPC Bridge](docs/RPC_BRIDGE.md) for the protocol and method reference.
+
+### Native Agent capabilities
+
+The RPC worker also exposes SDK-owned Agent capabilities without requiring
+TypeScript tool callbacks: workspace file operations, the Linux sandbox,
+Python package management, Notes and ARC Memory. Capabilities are enabled or
+disabled per Agent and can be changed while a stream is running; updates apply
+at the next model/tool-selection boundary. Workspace tools require an explicit
+workspace root and remain disabled by default.
+
+See [Native Agent capabilities in the RPC guide](docs/RPC_BRIDGE.md#native-agent-capabilities)
+for the capability groups, TypeScript API, workspace boundaries and sandbox
+requirements.
+
