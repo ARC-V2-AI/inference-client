@@ -291,7 +291,7 @@ const files = await agent.files.list({ pattern: "**/*.py", limit: 100 });
 const status = await agent.sandbox.status();
 const result = await agent.sandbox.run(["python", "-m", "pytest"], {
   cwd: ".",
-  timeout_s: 120,
+  timeoutS: 120,
 });
 const process = await agent.sandbox.startProcess(["python", "-m", "http.server", "8000"]);
 const output = await agent.sandbox.processOutput(process.process_id);
