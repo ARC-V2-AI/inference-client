@@ -92,6 +92,7 @@ in `event`.
 ### Runtime and audio
 
 `runtime.status`, `runtime.capabilities`, `runtime.version`, `runtime.memory`,
+`runtime.config`,
 `runtime.clear_cache`, and `runtime.process_content` forward to the matching
 SDK Runtime resources. `inference.request` forwards a JSON request using the
 SDK's configured Runtime client. `audio.transcribe` accepts base64 audio,
@@ -168,7 +169,10 @@ SDK's trust boundaries and fail-soft behavior.
 ### Runtime
 
 `runtime.status`, `runtime.capabilities`, `runtime.version` and `runtime.memory`
-expose the existing Runtime resource inspection methods.
+expose the existing Runtime resource inspection methods. `runtime.config`
+reports the effective Runtime URL and port configured for this worker. The
+service can use the existing `--runtime-url` worker option to override the
+inherited configuration explicitly.
 
 ## TypeScript tools
 

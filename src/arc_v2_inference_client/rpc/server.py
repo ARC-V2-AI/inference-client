@@ -10,6 +10,7 @@ import base64
 import binascii
 import sys
 import uuid
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Any, TextIO
 
@@ -46,7 +47,7 @@ _MEMORY_METHODS = {
     "archive", "forget", "stats", "set_persona_entry", "set_directive",
 }
 _RUNTIME_METHODS = {
-    "status", "capabilities", "version", "memory", "clear_cache", "process_content"
+    "status", "capabilities", "version", "memory", "config", "clear_cache", "process_content"
 }
 
 
@@ -729,6 +730,16 @@ class RpcServer:
         operation = method.removeprefix("runtime.")
         if operation not in _RUNTIME_METHODS:
             raise RpcFault(-32601, f"Method not found: {method}")
+        if operation == "config":
+            runtime_url = self.client.base_url
+            parsed = urlsplit(runtime_url)
+            runtime_port = parsed.port
+            if runtime_port is None:
+                runtime_port = {"http": 80, "https": 443}.get(parsed.scheme.lower())
+            return {
+                "runtime_url": runtime_url,
+                "runtime_port": runtime_port,
+            }
         function = getattr(self.client.runtime, operation)
         return await function(**params)
 
