@@ -6,6 +6,8 @@ JSONL protocol messages only; diagnostics belong on stderr.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import sys
 import uuid
 from dataclasses import dataclass
@@ -43,7 +45,9 @@ _MEMORY_METHODS = {
     "remember_procedure", "list_memories", "get_memory", "update_memory",
     "archive", "forget", "stats", "set_persona_entry", "set_directive",
 }
-_RUNTIME_METHODS = {"status", "capabilities", "version", "memory"}
+_RUNTIME_METHODS = {
+    "status", "capabilities", "version", "memory", "clear_cache", "process_content"
+}
 
 
 @dataclass(slots=True)
@@ -82,6 +86,7 @@ class RpcServer:
         self._event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._pending_host_calls: dict[str, asyncio.Future[Any]] = {}
         self._agents: dict[str, _AgentEntry] = {}
+        self._audio_tasks: dict[str, asyncio.Task[Any]] = {}
         self._request_tasks: set[asyncio.Task[Any]] = set()
         self._event_writer_task: asyncio.Task[None] | None = None
         self._closing = False
@@ -298,6 +303,10 @@ class RpcServer:
             return await self._dispatch_memory(method, params)
         if method.startswith("runtime."):
             return await self._dispatch_runtime(method, params)
+        if method.startswith("audio."):
+            return await self._dispatch_audio(method, params, request_id)
+        if method == "inference.request":
+            return await self._dispatch_request(params)
         raise RpcFault(-32601, f"Method not found: {method}")
 
     @staticmethod
@@ -722,6 +731,94 @@ class RpcServer:
             raise RpcFault(-32601, f"Method not found: {method}")
         function = getattr(self.client.runtime, operation)
         return await function(**params)
+
+    async def _dispatch_request(self, params: dict[str, Any]) -> Any:
+        """Expose the SDK's existing JSON Runtime request method over RPC."""
+        method = params.get("method")
+        path = params.get("path")
+        if not isinstance(method, str) or not isinstance(path, str):
+            raise RpcFault(-32602, "method and path must be strings")
+        json_body = params.get("json_body")
+        query = params.get("params")
+        headers = params.get("headers")
+        if query is not None and not isinstance(query, dict):
+            raise RpcFault(-32602, "params must be an object")
+        if headers is not None and not isinstance(headers, dict):
+            raise RpcFault(-32602, "headers must be an object")
+        return await self.client.request(
+            method.upper(), path, json_body=json_body, params=query, headers=headers
+        )
+
+    async def _dispatch_audio(
+        self, method: str, params: dict[str, Any], request_id: Any
+    ) -> Any:
+        operation = method.removeprefix("audio.")
+        if operation == "cancel":
+            target_id = str(params.get("stream_id") or "")
+            task = self._audio_tasks.get(target_id)
+            if task is None or task.done():
+                return {"cancelled": False}
+            task.cancel()
+            return {"cancelled": True}
+        if operation == "transcribe":
+            encoded = params.get("audio")
+            if not isinstance(encoded, str):
+                raise RpcFault(-32602, "audio must be a base64 string")
+            try:
+                payload = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise RpcFault(-32602, "audio must be valid base64") from exc
+            if not payload:
+                raise RpcFault(-32602, "audio must not be empty")
+            if len(payload) > 20 * 1024 * 1024:
+                raise RpcFault(-32602, "audio payload exceeds the 20 MiB limit")
+            filename = params.get("filename", "audio.wav")
+            if not isinstance(filename, str):
+                raise RpcFault(-32602, "filename must be a string")
+            result = await self.client.audio.transcribe(
+                payload,
+                language=params.get("language"),
+                filename=filename,
+            )
+            return to_jsonable(result)
+        if operation == "synthesize":
+            text = params.get("text")
+            if not isinstance(text, str):
+                raise RpcFault(-32602, "text must be a string")
+            result = await self.client.audio.synthesize(
+                text,
+                language=params.get("language"),
+                voice=params.get("voice"),
+                response_format=str(params.get("response_format", "wav")),
+            )
+            return to_jsonable(result)
+        if operation == "providers":
+            return await self.client.audio.providers()
+        if operation == "stream":
+            text = params.get("text")
+            if not isinstance(text, str):
+                raise RpcFault(-32602, "text must be a string")
+            sequence = 0
+            task = asyncio.current_task()
+            stream_id = str(request_id)
+            if task is not None:
+                self._audio_tasks[stream_id] = task
+            try:
+                async for chunk in self.client.audio.stream(
+                    text, language=params.get("language"), voice=params.get("voice")
+                ):
+                    sequence += 1
+                    await self._notify("rpc.event", {
+                        "request_id": stream_id,
+                        "agent_id": "audio",
+                        "sequence": sequence,
+                        "kind": "audio",
+                        "event": to_jsonable(chunk),
+                    })
+            finally:
+                self._audio_tasks.pop(stream_id, None)
+            return {"chunks": sequence}
+        raise RpcFault(-32601, f"Method not found: {method}")
 
 
 async def serve_stdio() -> None:

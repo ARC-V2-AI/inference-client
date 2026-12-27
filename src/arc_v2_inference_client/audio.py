@@ -169,9 +169,11 @@ class AsyncAudioResource:
         audio: bytes | bytearray | memoryview | str | PathLike[str],
         *,
         language: str | None = None,
+        filename: str | None = None,
     ) -> AudioTranscriptionResult:
         """Asynchronously transcribe a local audio file or byte payload."""
-        payload, filename = await asyncio.to_thread(_read_audio_source, audio)
+        payload, source_filename = await asyncio.to_thread(_read_audio_source, audio)
+        filename = filename or source_filename
         request: dict[str, Any] = {
             "audio": base64.b64encode(payload).decode("ascii"),
             "filename": filename,

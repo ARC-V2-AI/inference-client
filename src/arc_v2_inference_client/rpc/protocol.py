@@ -11,7 +11,8 @@ from typing import Any, Mapping
 JSONRPC_VERSION = "2.0"
 PROTOCOL_NAME = "arc-inference-rpc"
 PROTOCOL_VERSION = "1.0.0"
-MAX_MESSAGE_BYTES = 16 * 1024 * 1024
+# Audio payloads are base64 encoded across JSONL and may reach 20 MiB raw.
+MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 
 
 class RpcFault(Exception):

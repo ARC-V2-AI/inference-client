@@ -71,7 +71,7 @@ Tool code is never serialized or evaluated in Python.
 
 - JSON-RPC version: `2.0`.
 - Framing: one UTF-8 JSON object per line (JSONL).
-- Maximum inbound frame size: 16 MiB.
+- Maximum inbound frame size: 32 MiB (allows the SDK's base64 encoded audio limit).
 - Request IDs: strings or integers; the TypeScript client uses unique strings.
 - Notifications: messages without an `id` do not receive a response.
 - Errors: standard JSON-RPC codes are used for parse, invalid request, method,
@@ -84,8 +84,20 @@ contains the protocol name/version, SDK version and supported capabilities.
 Events are sent as `rpc.event` notifications. `params` contains `request_id`,
 `agent_id`, `kind`, optional `sequence`, and the SDK event payload in `event`.
 `kind` is `stream` for model stream chunks and `agent` for lifecycle/tool events.
+Audio stream notifications use `kind: "audio"` and carry the SDK audio chunk
+in `event`.
 
 ## Methods
+
+### Runtime and audio
+
+`runtime.status`, `runtime.capabilities`, `runtime.version`, `runtime.memory`,
+`runtime.clear_cache`, and `runtime.process_content` forward to the matching
+SDK Runtime resources. `inference.request` forwards a JSON request using the
+SDK's configured Runtime client. `audio.transcribe` accepts base64 audio,
+`audio.synthesize` returns base64 audio bytes, `audio.providers` lists installed
+providers, and `audio.stream` emits aligned PCM chunks as `rpc.event` messages.
+The TypeScript client decodes audio byte results into `Uint8Array` values.
 
 ### System
 
